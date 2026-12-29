@@ -6,129 +6,544 @@
              xmlns:models="using:S2V.Mobile.Models"
              mc:Ignorable="d"
              d:DesignWidth="412"
-             d:DesignHeight="800"
+             d:DesignHeight="890"
              x:Class="S2V.Mobile.Views.PackageView"
-             x:DataType="vm:PackageViewModel">
-  <Grid RowDefinitions="Auto,Auto,Auto,Auto,*" Margin="12,8,12,12">
-    <Grid Grid.Row="0" ColumnDefinitions="*,Auto">
-      <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
-        <TextBlock Text="No package opened"
-                   FontSize="18"
-                   FontWeight="SemiBold"
-                   IsVisible="{Binding IsPackageNotLoaded}" />
-        <TextBlock Text="{Binding PackageName}"
-                   FontSize="18"
-                   FontWeight="SemiBold"
-                   TextTrimming="CharacterEllipsis"
-                   IsVisible="{Binding IsPackageLoaded}" />
-        <TextBlock Text="{Binding Summary}"
-                   FontSize="12"
-                   Opacity="0.7"
-                   TextTrimming="CharacterEllipsis"
-                   IsVisible="{Binding IsPackageLoaded}" />
-      </StackPanel>
-      <Button Grid.Column="1"
-              Content="Open VPK"
-              Command="{Binding OpenVpkCommand}"
-              IsEnabled="{Binding IsNotBusy}"
-              VerticalAlignment="Center"
-              Margin="10,0,0,0" />
-    </Grid>
+             x:DataType="vm:PackageViewModel"
+             Background="#F5F6F8">
+  <UserControl.Styles>
+    <Style Selector="Button.iconButton">
+      <Setter Property="Width" Value="44" />
+      <Setter Property="Height" Value="44" />
+      <Setter Property="Padding" Value="0" />
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="CornerRadius" Value="22" />
+      <Setter Property="HorizontalContentAlignment" Value="Center" />
+      <Setter Property="VerticalContentAlignment" Value="Center" />
+    </Style>
 
-    <ProgressBar Grid.Row="1"
-                 IsIndeterminate="True"
-                 IsVisible="{Binding IsBusy}"
-                 Margin="0,8,0,0" />
+    <Style Selector="Button.menuSection">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="CornerRadius" Value="10" />
+      <Setter Property="Padding" Value="10,10" />
+      <Setter Property="HorizontalAlignment" Value="Stretch" />
+      <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+    </Style>
 
-    <TextBlock Grid.Row="2"
-               Text="{Binding StatusMessage}"
-               IsVisible="{Binding HasStatusMessage}"
-               FontSize="12"
-               Opacity="0.75"
-               TextWrapping="Wrap"
-               Margin="0,4,0,0" />
+    <Style Selector="Button.menuItem">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="CornerRadius" Value="10" />
+      <Setter Property="Padding" Value="10,9" />
+      <Setter Property="HorizontalAlignment" Value="Stretch" />
+      <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+    </Style>
 
-    <Grid Grid.Row="3"
-          ColumnDefinitions="*,Auto"
-          IsVisible="{Binding IsPackageLoaded}"
-          Margin="0,8,0,0">
-      <TextBox Grid.Column="0"
-               Text="{Binding CurrentPath, Mode=TwoWay}"
-               PlaceholderText="Path in package"
-               KeyDown="OnPathKeyDown" />
-      <Button Grid.Column="1"
-              Content="Go"
-              Command="{Binding NavigateToPathCommand}"
-              CommandParameter="{Binding CurrentPath}"
-              Margin="8,0,0,0" />
-    </Grid>
+    <Style Selector="Button.chevronButton">
+      <Setter Property="Width" Value="28" />
+      <Setter Property="Height" Value="36" />
+      <Setter Property="Padding" Value="0" />
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="CornerRadius" Value="8" />
+      <Setter Property="HorizontalContentAlignment" Value="Center" />
+      <Setter Property="VerticalContentAlignment" Value="Center" />
+    </Style>
 
-    <StackPanel Grid.Row="4"
-                IsVisible="{Binding IsPackageNotLoaded}"
-                VerticalAlignment="Center"
-                Spacing="8">
-      <TextBlock Text="No package opened"
-                 FontSize="20"
-                 FontWeight="SemiBold"
-                 HorizontalAlignment="Center" />
-      <TextBlock Text="Tap Open VPK to choose a .vpk file. The selected file is copied to app storage and opened read-only."
-                 TextWrapping="Wrap"
-                 TextAlignment="Center"
-                 Opacity="0.7" />
-    </StackPanel>
+    <Style Selector="Border.drawer">
+      <Setter Property="RenderTransform" Value="translateX(-320px)" />
+      <Setter Property="Transitions">
+        <Transitions>
+          <TransformOperationsTransition Property="RenderTransform" Duration="0:0:0.24" Easing="CubicEaseOut" />
+        </Transitions>
+      </Setter>
+    </Style>
 
-    <Grid Grid.Row="4"
-          RowDefinitions="2*,*"
-          IsVisible="{Binding IsPackageLoaded}">
+    <Style Selector="Border.drawer.open">
+      <Setter Property="RenderTransform" Value="translateX(0px)" />
+    </Style>
+
+    <Style Selector="Border.scrim">
+      <Setter Property="Opacity" Value="0" />
+      <Setter Property="IsHitTestVisible" Value="False" />
+      <Setter Property="Transitions">
+        <Transitions>
+          <DoubleTransition Property="Opacity" Duration="0:0:0.2" />
+        </Transitions>
+      </Setter>
+    </Style>
+
+    <Style Selector="Border.scrim.open">
+      <Setter Property="Opacity" Value="1" />
+      <Setter Property="IsHitTestVisible" Value="True" />
+    </Style>
+
+    <Style Selector="Border.vpkMenu">
+      <Setter Property="MaxHeight" Value="0" />
+      <Setter Property="Opacity" Value="0" />
+      <Setter Property="IsHitTestVisible" Value="False" />
+      <Setter Property="ClipToBounds" Value="True" />
+      <Setter Property="Transitions">
+        <Transitions>
+          <DoubleTransition Property="MaxHeight" Duration="0:0:0.2" Easing="CubicEaseOut" />
+          <DoubleTransition Property="Opacity" Duration="0:0:0.2" />
+        </Transitions>
+      </Setter>
+    </Style>
+
+    <Style Selector="Border.vpkMenu.open">
+      <Setter Property="MaxHeight" Value="180" />
+      <Setter Property="Opacity" Value="1" />
+      <Setter Property="IsHitTestVisible" Value="True" />
+    </Style>
+
+    <Style Selector="Border.treeRow">
+      <Setter Property="Height" Value="44" />
+      <Setter Property="CornerRadius" Value="8" />
+      <Setter Property="Background" Value="Transparent" />
+    </Style>
+
+    <Style Selector="Border.treeRow.current">
+      <Setter Property="Background" Value="#E8F0FE" />
+    </Style>
+
+    <Style Selector="ListBoxItem">
+      <Setter Property="Padding" Value="0" />
+      <Setter Property="Margin" Value="0,0,0,6" />
+      <Setter Property="CornerRadius" Value="12" />
+    </Style>
+  </UserControl.Styles>
+
+  <Grid x:Name="Root"
+        TopLevel.AutoSafeAreaPadding="True"
+        ClipToBounds="True">
+    <Grid RowDefinitions="Auto,Auto,*">
       <Border Grid.Row="0"
-              BorderBrush="#33888888"
-              BorderThickness="1"
-              CornerRadius="6">
-        <TreeView x:Name="FolderTree"
-                  ItemsSource="{Binding Folders}"
-                  SelectionChanged="OnFolderSelectionChanged"
-                  Margin="4">
-          <TreeView.ItemTemplate>
-            <TreeDataTemplate ItemsSource="{Binding Children}"
-                              x:DataType="models:PackageFolderNode">
-              <TextBlock Text="{Binding Name}"
-                         TextTrimming="CharacterEllipsis" />
-            </TreeDataTemplate>
-          </TreeView.ItemTemplate>
-        </TreeView>
+              Background="#FFFFFF"
+              BorderBrush="#E3E5E8"
+              BorderThickness="0,0,0,1"
+              Padding="4,4,12,4">
+        <Grid ColumnDefinitions="Auto,*,Auto" VerticalAlignment="Center">
+          <Button Grid.Column="0"
+                  Classes="iconButton"
+                  Click="OnMenuButtonClick">
+            <Path Width="22"
+                  Height="22"
+                  Stretch="Uniform"
+                  Fill="#1A1C1E"
+                  Data="M3,6H21V8H3V6M3,11H21V13H3V11M3,16H21V18H3V16Z" />
+          </Button>
+
+          <StackPanel Grid.Column="1"
+                      Margin="4,0,8,0"
+                      VerticalAlignment="Center"
+                      Spacing="1"
+                      IsVisible="{Binding IsPackageLoaded}">
+            <TextBlock Text="{Binding PackageName}"
+                       FontSize="17"
+                       FontWeight="SemiBold"
+                       Foreground="#1A1C1E"
+                       TextTrimming="CharacterEllipsis"
+                       MaxLines="1" />
+            <TextBlock Text="{Binding Summary}"
+                       FontSize="12"
+                       Foreground="#5F6368"
+                       TextTrimming="CharacterEllipsis"
+                       MaxLines="1" />
+          </StackPanel>
+
+          <TextBlock Grid.Column="1"
+                     Text="No open files"
+                     FontSize="16"
+                     FontWeight="SemiBold"
+                     Foreground="#5F6368"
+                     VerticalAlignment="Center"
+                     Margin="4,0,8,0"
+                     TextTrimming="CharacterEllipsis"
+                     IsVisible="{Binding IsPackageNotLoaded}" />
+
+          <ProgressBar Grid.Column="2"
+                       Width="48"
+                       Height="4"
+                       IsIndeterminate="True"
+                       IsVisible="{Binding IsBusy}"
+                       VerticalAlignment="Center" />
+        </Grid>
       </Border>
 
       <Border Grid.Row="1"
-              BorderBrush="#33888888"
+              Margin="12,10,12,8"
+              Background="#FFFFFF"
+              BorderBrush="#E3E5E8"
               BorderThickness="1"
-              CornerRadius="6"
-              Margin="0,8,0,0">
-        <ListBox x:Name="FileList"
-                 ItemsSource="{Binding Rows}"
-                 SelectionChanged="OnRowSelectionChanged"
-                 Margin="4">
-          <ListBox.ItemTemplate>
-            <DataTemplate x:DataType="models:PackageRow">
-              <Grid ColumnDefinitions="*,Auto" Margin="8,6">
-                <StackPanel Grid.Column="0" Spacing="2">
-                  <TextBlock Text="{Binding Name}"
-                             TextTrimming="CharacterEllipsis" />
-                  <TextBlock Text="{Binding Type}"
-                             FontSize="11"
-                             Opacity="0.65"
-                             TextTrimming="CharacterEllipsis" />
-                </StackPanel>
-                <TextBlock Grid.Column="1"
-                           Text="{Binding SizeText}"
-                           FontSize="11"
-                           Opacity="0.7"
-                           VerticalAlignment="Center"
-                           Margin="8,0,0,0" />
-              </Grid>
-            </DataTemplate>
-          </ListBox.ItemTemplate>
-        </ListBox>
+              CornerRadius="12"
+              IsVisible="{Binding IsPackageLoaded}">
+        <Grid>
+          <Grid ColumnDefinitions="*,Auto,Auto"
+                IsVisible="{Binding IsNavigationMode}">
+            <TextBox Grid.Column="0"
+                     Text="{Binding CurrentPath, Mode=TwoWay}"
+                     PlaceholderText="Path in package"
+                     BorderThickness="0"
+                     Background="Transparent"
+                     Foreground="#1A1C1E"
+                     Padding="12,0,8,0"
+                     MinHeight="44"
+                     VerticalContentAlignment="Center"
+                     KeyDown="OnPathKeyDown" />
+            <Button Grid.Column="1"
+                    Classes="iconButton"
+                    Command="{Binding NavigateToPathCommand}"
+                    CommandParameter="{Binding CurrentPath}">
+              <Path Width="20"
+                    Height="20"
+                    Stretch="Uniform"
+                    Fill="#2F6FED"
+                    Data="M4,11V13H16L10.5,18.5L11.92,19.92L19.84,12L11.92,4.08L10.5,5.5L16,11H4Z" />
+            </Button>
+            <Button Grid.Column="2"
+                    Classes="iconButton"
+                    Command="{Binding ToggleSearchCommand}"
+                    Click="OnSearchButtonClick">
+              <Path Width="20"
+                    Height="20"
+                    Stretch="Uniform"
+                    Fill="#5F6368"
+                    Data="M9.5,3A6.5,6.5 0 0,1 16,9.5C16,11.11 15.41,12.59 14.44,13.73L14.71,14H15.5L20.5,19L19,20.5L14,15.5V14.71L13.73,14.44C12.59,15.41 11.11,16 9.5,16A6.5,6.5 0 0,1 3,9.5A6.5,6.5 0 0,1 9.5,3M9.5,5C7,5 5,7 5,9.5C5,12 7,14 9.5,14C12,14 14,12 14,9.5C14,7 12,5 9.5,5Z" />
+            </Button>
+          </Grid>
+
+          <Grid ColumnDefinitions="Auto,*,Auto"
+                IsVisible="{Binding IsSearchMode}">
+            <Path Grid.Column="0"
+                  Width="20"
+                  Height="20"
+                  Margin="12,0,6,0"
+                  Stretch="Uniform"
+                  Fill="#5F6368"
+                  VerticalAlignment="Center"
+                  Data="M9.5,3A6.5,6.5 0 0,1 16,9.5C16,11.11 15.41,12.59 14.44,13.73L14.71,14H15.5L20.5,19L19,20.5L14,15.5V14.71L13.73,14.44C12.59,15.41 11.11,16 9.5,16A6.5,6.5 0 0,1 3,9.5A6.5,6.5 0 0,1 9.5,3M9.5,5C7,5 5,7 5,9.5C5,12 7,14 9.5,14C12,14 14,12 14,9.5C14,7 12,5 9.5,5Z" />
+            <TextBox x:Name="SearchBox"
+                     Grid.Column="1"
+                     Text="{Binding SearchQuery, Mode=TwoWay}"
+                     PlaceholderText="Search files by name"
+                     BorderThickness="0"
+                     Background="Transparent"
+                     Foreground="#1A1C1E"
+                     Padding="4,0,8,0"
+                     MinHeight="44"
+                     VerticalContentAlignment="Center" />
+            <Button Grid.Column="2"
+                    Classes="iconButton"
+                    Command="{Binding ToggleSearchCommand}">
+              <Path Width="20"
+                    Height="20"
+                    Stretch="Uniform"
+                    Fill="#5F6368"
+                    Data="M19,6.41L17.59,5L12,10.59L6.41,5L5,6.41L10.59,12L5,17.59L6.41,19L12,13.41L17.59,19L19,17.59L13.41,12L19,6.41Z" />
+            </Button>
+          </Grid>
+        </Grid>
       </Border>
+
+      <Grid Grid.Row="2">
+        <StackPanel IsVisible="{Binding IsPackageNotLoaded}"
+                    VerticalAlignment="Center"
+                    HorizontalAlignment="Center"
+                    Margin="32,0,32,64"
+                    Spacing="12">
+          <Border Width="64"
+                  Height="64"
+                  CornerRadius="20"
+                  Background="#E8F0FE"
+                  HorizontalAlignment="Center">
+            <Path Width="30"
+                  Height="30"
+                  Stretch="Uniform"
+                  Fill="#2F6FED"
+                  HorizontalAlignment="Center"
+                  VerticalAlignment="Center"
+                  Data="M10,4H4C2.9,4 2,4.9 2,6V18C2,19.1 2.9,20 4,20H20C21.1,20 22,19.1 22,18V8C22,6.9 21.1,6 20,6H12L10,4Z" />
+          </Border>
+          <TextBlock Text="No VPK open"
+                     FontSize="20"
+                     FontWeight="SemiBold"
+                     Foreground="#1A1C1E"
+                     HorizontalAlignment="Center" />
+          <TextBlock Text="Open a .vpk file from the menu to browse its contents."
+                     FontSize="14"
+                     Foreground="#5F6368"
+                     TextWrapping="Wrap"
+                     TextAlignment="Center" />
+          <TextBlock Text="{Binding StatusMessage}"
+                     IsVisible="{Binding HasStatusMessage}"
+                     FontSize="12"
+                     Foreground="#B3261E"
+                     TextWrapping="Wrap"
+                     TextAlignment="Center" />
+        </StackPanel>
+
+        <Grid IsVisible="{Binding IsPackageLoaded}">
+          <ListBox x:Name="FileList"
+                   ItemsSource="{Binding Rows}"
+                   SelectionChanged="OnRowSelectionChanged"
+                   Background="Transparent"
+                   BorderThickness="0"
+                   Padding="8,0,8,12">
+            <ListBox.ItemTemplate>
+              <DataTemplate x:DataType="models:PackageRow">
+                <Border Padding="10,8" CornerRadius="12" Background="Transparent">
+                  <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12">
+                    <Border Grid.Column="0"
+                            Width="40"
+                            Height="40"
+                            CornerRadius="12"
+                            Background="#E8F0FE"
+                            VerticalAlignment="Center">
+                      <Grid>
+                        <Path IsVisible="{Binding IsFolder}"
+                              Width="22"
+                              Height="22"
+                              Stretch="Uniform"
+                              Fill="#2F6FED"
+                              HorizontalAlignment="Center"
+                              VerticalAlignment="Center"
+                              Data="M10,4H4C2.9,4 2,4.9 2,6V18C2,19.1 2.9,20 4,20H20C21.1,20 22,19.1 22,18V8C22,6.9 21.1,6 20,6H12L10,4Z" />
+                        <Path IsVisible="{Binding IsFile}"
+                              Width="22"
+                              Height="22"
+                              Stretch="Uniform"
+                              Fill="#5F6368"
+                              HorizontalAlignment="Center"
+                              VerticalAlignment="Center"
+                              Data="M14,2H6C4.9,2 4,2.9 4,4V20C4,21.1 4.9,22 6,22H18C19.1,22 20,21.1 20,20V8L14,2M18,20H6V4H13V9H18V20Z" />
+                      </Grid>
+                    </Border>
+
+                    <StackPanel Grid.Column="1"
+                                VerticalAlignment="Center"
+                                Spacing="2">
+                      <TextBlock Text="{Binding Name}"
+                                 FontSize="15"
+                                 FontWeight="Medium"
+                                 Foreground="#1A1C1E"
+                                 TextTrimming="CharacterEllipsis" />
+                      <TextBlock Text="{Binding Type}"
+                                 FontSize="12"
+                                 Foreground="#5F6368"
+                                 TextTrimming="CharacterEllipsis" />
+                    </StackPanel>
+
+                    <TextBlock Grid.Column="2"
+                               Text="{Binding SizeText}"
+                               FontSize="12"
+                               Foreground="#5F6368"
+                               VerticalAlignment="Center"
+                               Margin="8,0,0,0" />
+                  </Grid>
+                </Border>
+              </DataTemplate>
+            </ListBox.ItemTemplate>
+          </ListBox>
+        </Grid>
+      </Grid>
     </Grid>
+
+    <Border x:Name="Scrim"
+            Classes="scrim"
+            Classes.open="{Binding IsSidebarOpen}"
+            Background="#66000000"
+            PointerPressed="OnScrimPointerPressed" />
+
+    <Border x:Name="Sidebar"
+            Classes="drawer"
+            Classes.open="{Binding IsSidebarOpen}"
+            Width="304"
+            HorizontalAlignment="Left"
+            Background="#FFFFFF"
+            BorderBrush="#E3E5E8"
+            BorderThickness="0,0,1,0"
+            PointerPressed="OnSidebarPointerPressed"
+            PointerMoved="OnSidebarPointerMoved"
+            PointerReleased="OnSidebarPointerReleased"
+            PointerCaptureLost="OnSidebarPointerCaptureLost">
+      <Grid RowDefinitions="Auto,*" Margin="8,10,8,0">
+        <StackPanel Grid.Row="0" Spacing="2">
+          <Button Classes="menuSection"
+                  Command="{Binding ToggleVpkMenuCommand}">
+            <Grid ColumnDefinitions="Auto,*,Auto">
+              <Border Grid.Column="0"
+                      Width="32"
+                      Height="32"
+                      CornerRadius="9"
+                      Background="#E8F0FE">
+                <Path Width="18"
+                      Height="18"
+                      Stretch="Uniform"
+                      Fill="#2F6FED"
+                      HorizontalAlignment="Center"
+                      VerticalAlignment="Center"
+                      Data="M10,4H4C2.9,4 2,4.9 2,6V18C2,19.1 2.9,20 4,20H20C21.1,20 22,19.1 22,18V8C22,6.9 21.1,6 20,6H12L10,4Z" />
+              </Border>
+              <TextBlock Grid.Column="1"
+                         Text="VPK"
+                         FontSize="16"
+                         FontWeight="SemiBold"
+                         Foreground="#1A1C1E"
+                         VerticalAlignment="Center"
+                         Margin="12,0,0,0" />
+              <TextBlock Grid.Column="2"
+                         Text="{Binding VpkMenuArrow}"
+                         FontSize="18"
+                         Foreground="#5F6368"
+                         VerticalAlignment="Center" />
+            </Grid>
+          </Button>
+
+          <Border Classes="vpkMenu"
+                  Classes.open="{Binding IsVpkMenuExpanded}">
+            <StackPanel Margin="12,0,0,4" Spacing="2">
+              <Button Classes="menuItem"
+                      Command="{Binding OpenVpkCommand}"
+                      IsEnabled="{Binding IsNotBusy}"
+                      Click="OnOpenVpkMenuClick">
+                <StackPanel Orientation="Horizontal" Spacing="12">
+                  <Path Width="20"
+                        Height="20"
+                        Stretch="Uniform"
+                        Fill="#2F6FED"
+                        Data="M10,4H4C2.9,4 2,4.9 2,6V18C2,19.1 2.9,20 4,20H20C21.1,20 22,19.1 22,18V8C22,6.9 21.1,6 20,6H12L10,4Z" />
+                  <TextBlock Text="Open VPK"
+                             FontSize="15"
+                             Foreground="#1A1C1E"
+                             VerticalAlignment="Center" />
+                </StackPanel>
+              </Button>
+              <Button Classes="menuItem"
+                      Command="{Binding ShowNotImplementedCommand}">
+                <StackPanel Orientation="Horizontal" Spacing="12">
+                  <Path Width="20"
+                        Height="20"
+                        Stretch="Uniform"
+                        Fill="#5F6368"
+                        Data="M15,9H5V5H15M15,13V16H7V11H15M17,3H5C3.89,3 3,3.9 3,5V19C3,20.1 3.89,21 5,21H19C20.1,21 21,20.1 21,19V7L17,3M17,5.83L18.17,7H17V5.83M9,15H7V13H9V15M11,13H13V15H11V13M15,13H17V15H15V13M9,17H7V19H9V17M11,17H13V19H11V17M15,17H17V19H15V17Z" />
+                  <TextBlock Text="Save VPK"
+                             FontSize="15"
+                             Foreground="#1A1C1E"
+                             VerticalAlignment="Center" />
+                </StackPanel>
+              </Button>
+              <Button Classes="menuItem"
+                      Command="{Binding ShowNotImplementedCommand}">
+                <StackPanel Orientation="Horizontal" Spacing="12">
+                  <Path Width="20"
+                        Height="20"
+                        Stretch="Uniform"
+                        Fill="#5F6368"
+                        Data="M20.71,7.04C21.1,6.65 21.1,6 20.71,5.63L18.37,3.29C18,2.9 17.35,2.9 16.96,3.29L15.12,5.12L18.87,8.87M3,17.25V21H6.75L17.81,9.93L14.06,6.18L3,17.25Z" />
+                  <TextBlock Text="Edit VPK"
+                             FontSize="15"
+                             Foreground="#1A1C1E"
+                             VerticalAlignment="Center" />
+                </StackPanel>
+              </Button>
+            </StackPanel>
+          </Border>
+
+          <Border Height="1"
+                  Background="#E3E5E8"
+                  Margin="4,6,4,4" />
+        </StackPanel>
+
+        <Grid Grid.Row="1">
+          <TextBlock Text="No VPK open"
+                     IsVisible="{Binding IsPackageNotLoaded}"
+                     FontSize="14"
+                     Foreground="#5F6368"
+                     HorizontalAlignment="Center"
+                     Margin="0,24,0,0" />
+
+          <ScrollViewer x:Name="SidebarScroll"
+                        IsVisible="{Binding IsPackageLoaded}"
+                        HorizontalScrollBarVisibility="Disabled"
+                        VerticalScrollBarVisibility="Auto">
+            <ItemsControl ItemsSource="{Binding SidebarNodes}"
+                          Margin="0,0,0,16">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="models:PackageTreeNode">
+                  <Border Classes="treeRow"
+                          Classes.current="{Binding IsCurrent}"
+                          Margin="{Binding Indent}">
+                    <Grid ColumnDefinitions="Auto,*">
+                      <Button Grid.Column="0"
+                              Classes="chevronButton"
+                              IsVisible="{Binding HasChildren}"
+                              Click="OnTreeExpandClick">
+                        <TextBlock Text="{Binding ArrowGlyph}"
+                                   FontSize="14"
+                                   Foreground="#5F6368"
+                                   HorizontalAlignment="Center"
+                                   VerticalAlignment="Center" />
+                      </Button>
+
+                      <Border Grid.Column="1"
+                              Background="Transparent"
+                              Tapped="OnTreeNodeTapped">
+                        <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8" Margin="2,0,8,0">
+                          <Path Grid.Column="0"
+                                IsVisible="{Binding IsFolder}"
+                                Width="19"
+                                Height="19"
+                                Stretch="Uniform"
+                                Fill="#2F6FED"
+                                VerticalAlignment="Center"
+                                Data="M10,4H4C2.9,4 2,4.9 2,6V18C2,19.1 2.9,20 4,20H20C21.1,20 22,19.1 22,18V8C22,6.9 21.1,6 20,6H12L10,4Z" />
+                          <Path Grid.Column="0"
+                                IsVisible="{Binding IsFile}"
+                                Width="19"
+                                Height="19"
+                                Stretch="Uniform"
+                                Fill="#5F6368"
+                                VerticalAlignment="Center"
+                                Data="M14,2H6C4.9,2 4,2.9 4,4V20C4,21.1 4.9,22 6,22H18C19.1,22 20,21.1 20,20V8L14,2M18,20H6V4H13V9H18V20Z" />
+                          <TextBlock Grid.Column="1"
+                                     Text="{Binding Name}"
+                                     FontSize="14"
+                                     Foreground="#1A1C1E"
+                                     VerticalAlignment="Center"
+                                     TextTrimming="CharacterEllipsis"
+                                     MaxLines="1" />
+                          <TextBlock Grid.Column="2"
+                                     Text="{Binding SizeText}"
+                                     IsVisible="{Binding IsFile}"
+                                     FontSize="11"
+                                     Foreground="#5F6368"
+                                     VerticalAlignment="Center" />
+                        </Grid>
+                      </Border>
+                    </Grid>
+                  </Border>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </ScrollViewer>
+        </Grid>
+      </Grid>
+    </Border>
+
+    <Border IsVisible="{Binding HasNotice}"
+            HorizontalAlignment="Center"
+            VerticalAlignment="Bottom"
+            Margin="24,0,24,24"
+            Padding="16,10"
+            CornerRadius="20"
+            Background="#E61A1C1E"
+            IsHitTestVisible="False">
+      <TextBlock Text="{Binding NoticeMessage}"
+                 FontSize="13"
+                 Foreground="#FFFFFF"
+                 TextWrapping="Wrap" />
+    </Border>
   </Grid>
 </UserControl>

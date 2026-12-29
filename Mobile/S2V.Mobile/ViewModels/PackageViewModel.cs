@@ -11,8 +11,13 @@ namespace S2V.Mobile.ViewModels;
 public partial class PackageViewModel : ViewModelBase
 {
     private readonly IFilePickerService _filePicker;
+    private readonly Dictionary<VirtualPackageNode, PackageTreeNode> _folderTreeNodes = [];
     private Package? _package;
     private VirtualPackageNode? _virtualRoot;
+    private VirtualPackageNode? _currentFolder;
+    private PackageTreeNode? _treeRoot;
+    private PackageTreeNode? _currentTreeNode;
+    private bool _suppressSearchRefresh;
 
     public PackageViewModel(IFilePickerService filePicker)
     {
@@ -20,9 +25,9 @@ public partial class PackageViewModel : ViewModelBase
         Title = "Package";
     }
 
-    public ObservableCollection<PackageFolderNode> Folders { get; } = [];
-
     public ObservableCollection<PackageRow> Rows { get; } = [];
+
+    public ObservableCollection<PackageTreeNode> SidebarNodes { get; } = [];
 
     [ObservableProperty]
     public partial string CurrentPath { get; set; } = string.Empty;
@@ -42,11 +47,32 @@ public partial class PackageViewModel : ViewModelBase
     [ObservableProperty]
     public partial bool IsPackageLoaded { get; set; }
 
+    [ObservableProperty]
+    public partial bool IsSidebarOpen { get; set; }
+
+    [ObservableProperty]
+    public partial bool IsVpkMenuExpanded { get; set; }
+
+    [ObservableProperty]
+    public partial bool IsSearchMode { get; set; }
+
+    [ObservableProperty]
+    public partial string SearchQuery { get; set; } = string.Empty;
+
+    [ObservableProperty]
+    public partial string NoticeMessage { get; set; } = string.Empty;
+
     public bool IsPackageNotLoaded => !IsPackageLoaded;
 
     public bool IsNotBusy => !IsBusy;
 
     public bool HasStatusMessage => !string.IsNullOrWhiteSpace(StatusMessage);
+
+    public bool IsNavigationMode => !IsSearchMode;
+
+    public bool HasNotice => !string.IsNullOrWhiteSpace(NoticeMessage);
+
+    public string VpkMenuArrow => IsVpkMenuExpanded ? "▾" : "▸";
 
     partial void OnIsPackageLoadedChanged(bool value)
     {
@@ -61,6 +87,90 @@ public partial class PackageViewModel : ViewModelBase
     partial void OnStatusMessageChanged(string value)
     {
         OnPropertyChanged(nameof(HasStatusMessage));
+    }
+
+    partial void OnIsVpkMenuExpandedChanged(bool value)
+    {
+        OnPropertyChanged(nameof(VpkMenuArrow));
+    }
+
+    partial void OnIsSearchModeChanged(bool value)
+    {
+        OnPropertyChanged(nameof(IsNavigationMode));
+    }
+
+    partial void OnSearchQueryChanged(string value)
+    {
+        if (!_suppressSearchRefresh && IsPackageLoaded)
+        {
+            RefreshWorkspace();
+        }
+    }
+
+    partial void OnNoticeMessageChanged(string value)
+    {
+        OnPropertyChanged(nameof(HasNotice));
+    }
+
+    [RelayCommand]
+    private void OpenSidebar()
+    {
+        IsSidebarOpen = true;
+    }
+
+    [RelayCommand]
+    private void CloseSidebar()
+    {
+        IsSidebarOpen = false;
+    }
+
+    [RelayCommand]
+    private void ToggleVpkMenu()
+    {
+        IsVpkMenuExpanded = !IsVpkMenuExpanded;
+    }
+
+    [RelayCommand]
+    private void ToggleSearch()
+    {
+        if (!IsPackageLoaded)
+        {
+            return;
+        }
+
+        if (IsSearchMode)
+        {
+            ExitSearch();
+            RefreshWorkspace();
+        }
+        else
+        {
+            SearchQuery = string.Empty;
+            IsSearchMode = true;
+        }
+    }
+
+    [RelayCommand]
+    private async Task ShowNotImplementedAsync()
+    {
+        NoticeMessage = "Пока не реализовано";
+        var message = NoticeMessage;
+        await Task.Delay(TimeSpan.FromSeconds(2));
+        if (NoticeMessage == message)
+        {
+            NoticeMessage = string.Empty;
+        }
+    }
+
+    public bool HandleBack()
+    {
+        if (!IsSidebarOpen)
+        {
+            return false;
+        }
+
+        IsSidebarOpen = false;
+        return true;
     }
 
     [RelayCommand]
@@ -101,12 +211,12 @@ public partial class PackageViewModel : ViewModelBase
             PackageName = picked.DisplayName;
             Summary = $"{loaded.FolderCount} folders, {loaded.FileCount} files, {ByteSizeFormatter.Format(loaded.Root.TotalSize)}";
 
-            Folders.Clear();
-            foreach (var folder in loaded.Root.Folders.Values.OrderBy(static folder => folder.Name, StringComparer.OrdinalIgnoreCase))
-            {
-                Folders.Add(new PackageFolderNode(folder));
-            }
+            _suppressSearchRefresh = true;
+            IsSearchMode = false;
+            SearchQuery = string.Empty;
+            _suppressSearchRefresh = false;
 
+            ResetSidebarTree(loaded.Root);
             DisplayFolder(loaded.Root);
             IsPackageLoaded = true;
             StatusMessage = "Ready";
@@ -141,6 +251,41 @@ public partial class PackageViewModel : ViewModelBase
             DisplayFolder(row.FolderNode);
             StatusMessage = "Ready";
         }
+    }
+
+    public void OpenTreeNode(PackageTreeNode? node)
+    {
+        if (node is null)
+        {
+            return;
+        }
+
+        if (node.FolderNode is not null)
+        {
+            OpenFolder(node.FolderNode);
+            IsSidebarOpen = false;
+        }
+        else if (node.Entry is not null)
+        {
+            OpenRow(CreateFileRow(node.Entry));
+            IsSidebarOpen = false;
+        }
+    }
+
+    public void ToggleTreeNode(PackageTreeNode? node)
+    {
+        if (node is null || !node.IsFolder || !node.HasChildren)
+        {
+            return;
+        }
+
+        node.IsExpanded = !node.IsExpanded;
+        if (node.IsExpanded)
+        {
+            EnsureChildren(node);
+        }
+
+        RebuildSidebarTree();
     }
 
     [RelayCommand]
@@ -179,15 +324,40 @@ public partial class PackageViewModel : ViewModelBase
             }
         }
 
+        ExitSearch();
         DisplayFolder(node);
         StatusMessage = "Ready";
     }
 
     private void DisplayFolder(VirtualPackageNode node)
     {
-        CurrentPath = GetFolderPath(node);
+        _currentFolder = node;
+        var path = GetFolderPath(node);
+        CurrentPath = path.Length == 0 ? "/" : path;
+        RefreshWorkspace();
+        SyncSidebarSelection(node);
+    }
+
+    private void RefreshWorkspace()
+    {
         Rows.Clear();
 
+        if (_currentFolder is null)
+        {
+            return;
+        }
+
+        if (IsSearchMode && !string.IsNullOrWhiteSpace(SearchQuery))
+        {
+            AddSearchRows(SearchQuery.Trim());
+            return;
+        }
+
+        AddFolderRows(_currentFolder);
+    }
+
+    private void AddFolderRows(VirtualPackageNode node)
+    {
         if (node.Parent is not null)
         {
             Rows.Add(new PackageRow
@@ -213,13 +383,207 @@ public partial class PackageViewModel : ViewModelBase
 
         foreach (var file in node.Files.OrderBy(static file => file.GetFileName(), StringComparer.OrdinalIgnoreCase))
         {
-            Rows.Add(new PackageRow
+            Rows.Add(CreateFileRow(file));
+        }
+    }
+
+    private void AddSearchRows(string query)
+    {
+        if (_virtualRoot is null)
+        {
+            return;
+        }
+
+        var matches = new List<(string Path, PackageRow Row)>();
+        CollectMatchingFiles(_virtualRoot, query, matches);
+
+        foreach (var match in matches.OrderBy(static item => item.Path, StringComparer.OrdinalIgnoreCase))
+        {
+            Rows.Add(match.Row);
+        }
+    }
+
+    private static void CollectMatchingFiles(
+        VirtualPackageNode node,
+        string query,
+        List<(string Path, PackageRow Row)> matches)
+    {
+        var path = GetFolderPath(node);
+        var location = path.Length == 0 ? "Package root" : path;
+
+        foreach (var file in node.Files)
+        {
+            var name = file.GetFileName();
+            if (!name.Contains(query, StringComparison.OrdinalIgnoreCase))
             {
-                Name = file.GetFileName(),
-                Size = file.TotalLength,
-                Type = string.IsNullOrWhiteSpace(file.TypeName) ? "File" : file.TypeName,
-                Entry = file,
-            });
+                continue;
+            }
+
+            var fullPath = path.Length == 0 ? name : $"{path}{name}";
+            matches.Add((fullPath, CreateFileRow(file, location)));
+        }
+
+        foreach (var folder in node.Folders.Values)
+        {
+            CollectMatchingFiles(folder, query, matches);
+        }
+    }
+
+    private static PackageRow CreateFileRow(PackageEntry file, string? location = null)
+    {
+        return new PackageRow
+        {
+            Name = file.GetFileName(),
+            Size = file.TotalLength,
+            Type = location ?? (string.IsNullOrWhiteSpace(file.TypeName) ? "File" : file.TypeName),
+            Entry = file,
+        };
+    }
+
+    private void ExitSearch()
+    {
+        if (!IsSearchMode && string.IsNullOrEmpty(SearchQuery))
+        {
+            return;
+        }
+
+        _suppressSearchRefresh = true;
+        IsSearchMode = false;
+        SearchQuery = string.Empty;
+        _suppressSearchRefresh = false;
+    }
+
+    private void ResetSidebarTree(VirtualPackageNode root)
+    {
+        _folderTreeNodes.Clear();
+        _currentTreeNode = null;
+        SidebarNodes.Clear();
+
+        _treeRoot = new PackageTreeNode(root, null, -1);
+        _folderTreeNodes[root] = _treeRoot;
+        EnsureChildren(_treeRoot);
+        RebuildSidebarTree();
+    }
+
+    private void EnsureChildren(PackageTreeNode node)
+    {
+        if (node.Children is not null || node.FolderNode is null)
+        {
+            return;
+        }
+
+        var children = new List<PackageTreeNode>();
+
+        foreach (var folder in node.FolderNode.Folders.Values.OrderBy(static item => item.Name, StringComparer.OrdinalIgnoreCase))
+        {
+            var child = new PackageTreeNode(folder, node, node.Depth + 1);
+            children.Add(child);
+            _folderTreeNodes[folder] = child;
+        }
+
+        foreach (var file in node.FolderNode.Files.OrderBy(static item => item.GetFileName(), StringComparer.OrdinalIgnoreCase))
+        {
+            children.Add(new PackageTreeNode(file, node, node.Depth + 1));
+        }
+
+        node.SetChildren(children);
+    }
+
+    private void RebuildSidebarTree()
+    {
+        SidebarNodes.Clear();
+
+        if (_treeRoot is null)
+        {
+            return;
+        }
+
+        AppendVisibleChildren(_treeRoot);
+    }
+
+    private void AppendVisibleChildren(PackageTreeNode parent)
+    {
+        EnsureChildren(parent);
+
+        if (parent.Children is null)
+        {
+            return;
+        }
+
+        foreach (var child in parent.Children)
+        {
+            SidebarNodes.Add(child);
+
+            if (child.IsFolder && child.IsExpanded)
+            {
+                AppendVisibleChildren(child);
+            }
+        }
+    }
+
+    private void SyncSidebarSelection(VirtualPackageNode currentFolder)
+    {
+        if (_treeRoot is null)
+        {
+            return;
+        }
+
+        var expansionChanged = false;
+        PackageTreeNode? targetNode = null;
+
+        if (currentFolder.Parent is not null)
+        {
+            var chain = new List<VirtualPackageNode>();
+            for (var node = currentFolder; node is not null && node.Parent is not null; node = node.Parent)
+            {
+                chain.Add(node);
+            }
+
+            chain.Reverse();
+
+            var parentTreeNode = _treeRoot;
+            foreach (var folderNode in chain)
+            {
+                EnsureChildren(parentTreeNode);
+
+                if (!_folderTreeNodes.TryGetValue(folderNode, out var childNode))
+                {
+                    childNode = parentTreeNode.Children?.FirstOrDefault(
+                        candidate => ReferenceEquals(candidate.FolderNode, folderNode));
+
+                    if (childNode is null)
+                    {
+                        break;
+                    }
+
+                    _folderTreeNodes[folderNode] = childNode;
+                }
+
+                if (!ReferenceEquals(parentTreeNode, _treeRoot) && !parentTreeNode.IsExpanded)
+                {
+                    parentTreeNode.IsExpanded = true;
+                    expansionChanged = true;
+                }
+
+                parentTreeNode = childNode;
+                targetNode = childNode;
+            }
+        }
+
+        if (_currentTreeNode is not null && !ReferenceEquals(_currentTreeNode, targetNode))
+        {
+            _currentTreeNode.IsCurrent = false;
+        }
+
+        _currentTreeNode = targetNode;
+        if (targetNode is not null)
+        {
+            targetNode.IsCurrent = true;
+        }
+
+        if (expansionChanged)
+        {
+            RebuildSidebarTree();
         }
     }
 

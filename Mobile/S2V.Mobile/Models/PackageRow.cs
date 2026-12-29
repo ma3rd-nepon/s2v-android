@@ -20,5 +20,7 @@ public sealed class PackageRow
 
     public bool IsFolder => FolderNode is not null;
 
+    public bool IsFile => Entry is not null;
+
     public string SizeText => ByteSizeFormatter.Format(Size);
 }
