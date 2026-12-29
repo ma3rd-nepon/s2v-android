@@ -1,0 +1,38 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:vm="using:S2V.Mobile.ViewModels"
+             mc:Ignorable="d"
+             d:DesignWidth="412"
+             d:DesignHeight="800"
+             x:Class="S2V.Mobile.Views.HomeView"
+             x:DataType="vm:HomeViewModel">
+  <ScrollViewer>
+    <StackPanel Margin="16" Spacing="12">
+      <TextBlock Text="S2Droid"
+                 FontSize="28"
+                 FontWeight="Bold" />
+      <TextBlock Text="Source 2 Viewer for Android. Choose a section to continue."
+                 TextWrapping="Wrap"
+                 Opacity="0.75" />
+
+      <Button Command="{Binding OpenPackageCommand}"
+              Content="Package browser"
+              HorizontalAlignment="Stretch"
+              HorizontalContentAlignment="Left" />
+      <Button Command="{Binding OpenImagesCommand}"
+              Content="Images"
+              HorizontalAlignment="Stretch"
+              HorizontalContentAlignment="Left" />
+      <Button Command="{Binding OpenAudioCommand}"
+              Content="Audio"
+              HorizontalAlignment="Stretch"
+              HorizontalContentAlignment="Left" />
+      <Button Command="{Binding OpenExportCommand}"
+              Content="Export"
+              HorizontalAlignment="Stretch"
+              HorizontalContentAlignment="Left" />
+    </StackPanel>
+  </ScrollViewer>
+</UserControl>

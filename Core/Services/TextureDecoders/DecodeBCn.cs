@@ -1,0 +1,46 @@
+using System.Runtime.InteropServices;
+using SkiaSharp;
+using TinyBCSharp;
+
+namespace ValveResourceFormat.TextureDecoders;
+
+internal readonly struct DecodeBCn : ITextureDecoder
+{
+    readonly int w;
+    readonly int h;
+    readonly BlockFormat format;
+
+    public DecodeBCn(int w, int h, BlockFormat format)
+    {
+        this.w = w;
+        this.h = h;
+        this.format = format;
+    }
+
+    public void Decode(SKBitmap bitmap, Span<byte> input)
+    {
+        using var pixmap = bitmap.PeekPixels();
+        var data = pixmap.GetPixelSpan<byte>();
+
+        if (format == BlockFormat.BC6HUf16 && bitmap.ColorType != ResourceTypes.Texture.HalfHdrBitmapColorType)
+        {
+            using var dataHalf = new RentedBuffer<Half>(data.Length);
+
+            var decoder = BlockDecoder.Create(format);
+            decoder.Decode(input, w, h, MemoryMarshal.AsBytes(dataHalf.Span), bitmap.Width, bitmap.Height);
+
+            Common.ToClampedLdrColor(dataHalf.Span, data);
+        }
+        else
+        {
+            var decoder = BlockDecoder.Create(format);
+            decoder.Decode(input, w, h, data, bitmap.Width, bitmap.Height);
+        }
+
+        // BlockDecoders produce RGBA, we need BGRA
+        if (bitmap.ColorType == ResourceTypes.Texture.DefaultBitmapColorType)
+        {
+            Common.SwapRB(data);
+        }
+    }
+}

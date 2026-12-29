@@ -1,0 +1,134 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:vm="using:S2V.Mobile.ViewModels"
+             xmlns:models="using:S2V.Mobile.Models"
+             mc:Ignorable="d"
+             d:DesignWidth="412"
+             d:DesignHeight="800"
+             x:Class="S2V.Mobile.Views.PackageView"
+             x:DataType="vm:PackageViewModel">
+  <Grid RowDefinitions="Auto,Auto,Auto,Auto,*" Margin="12,8,12,12">
+    <Grid Grid.Row="0" ColumnDefinitions="*,Auto">
+      <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+        <TextBlock Text="No package opened"
+                   FontSize="18"
+                   FontWeight="SemiBold"
+                   IsVisible="{Binding IsPackageNotLoaded}" />
+        <TextBlock Text="{Binding PackageName}"
+                   FontSize="18"
+                   FontWeight="SemiBold"
+                   TextTrimming="CharacterEllipsis"
+                   IsVisible="{Binding IsPackageLoaded}" />
+        <TextBlock Text="{Binding Summary}"
+                   FontSize="12"
+                   Opacity="0.7"
+                   TextTrimming="CharacterEllipsis"
+                   IsVisible="{Binding IsPackageLoaded}" />
+      </StackPanel>
+      <Button Grid.Column="1"
+              Content="Open VPK"
+              Command="{Binding OpenVpkCommand}"
+              IsEnabled="{Binding IsNotBusy}"
+              VerticalAlignment="Center"
+              Margin="10,0,0,0" />
+    </Grid>
+
+    <ProgressBar Grid.Row="1"
+                 IsIndeterminate="True"
+                 IsVisible="{Binding IsBusy}"
+                 Margin="0,8,0,0" />
+
+    <TextBlock Grid.Row="2"
+               Text="{Binding StatusMessage}"
+               IsVisible="{Binding HasStatusMessage}"
+               FontSize="12"
+               Opacity="0.75"
+               TextWrapping="Wrap"
+               Margin="0,4,0,0" />
+
+    <Grid Grid.Row="3"
+          ColumnDefinitions="*,Auto"
+          IsVisible="{Binding IsPackageLoaded}"
+          Margin="0,8,0,0">
+      <TextBox Grid.Column="0"
+               Text="{Binding CurrentPath, Mode=TwoWay}"
+               PlaceholderText="Path in package"
+               KeyDown="OnPathKeyDown" />
+      <Button Grid.Column="1"
+              Content="Go"
+              Command="{Binding NavigateToPathCommand}"
+              CommandParameter="{Binding CurrentPath}"
+              Margin="8,0,0,0" />
+    </Grid>
+
+    <StackPanel Grid.Row="4"
+                IsVisible="{Binding IsPackageNotLoaded}"
+                VerticalAlignment="Center"
+                Spacing="8">
+      <TextBlock Text="No package opened"
+                 FontSize="20"
+                 FontWeight="SemiBold"
+                 HorizontalAlignment="Center" />
+      <TextBlock Text="Tap Open VPK to choose a .vpk file. The selected file is copied to app storage and opened read-only."
+                 TextWrapping="Wrap"
+                 TextAlignment="Center"
+                 Opacity="0.7" />
+    </StackPanel>
+
+    <Grid Grid.Row="4"
+          RowDefinitions="2*,*"
+          IsVisible="{Binding IsPackageLoaded}">
+      <Border Grid.Row="0"
+              BorderBrush="#33888888"
+              BorderThickness="1"
+              CornerRadius="6">
+        <TreeView x:Name="FolderTree"
+                  ItemsSource="{Binding Folders}"
+                  SelectionChanged="OnFolderSelectionChanged"
+                  Margin="4">
+          <TreeView.ItemTemplate>
+            <TreeDataTemplate ItemsSource="{Binding Children}"
+                              x:DataType="models:PackageFolderNode">
+              <TextBlock Text="{Binding Name}"
+                         TextTrimming="CharacterEllipsis" />
+            </TreeDataTemplate>
+          </TreeView.ItemTemplate>
+        </TreeView>
+      </Border>
+
+      <Border Grid.Row="1"
+              BorderBrush="#33888888"
+              BorderThickness="1"
+              CornerRadius="6"
+              Margin="0,8,0,0">
+        <ListBox x:Name="FileList"
+                 ItemsSource="{Binding Rows}"
+                 SelectionChanged="OnRowSelectionChanged"
+                 Margin="4">
+          <ListBox.ItemTemplate>
+            <DataTemplate x:DataType="models:PackageRow">
+              <Grid ColumnDefinitions="*,Auto" Margin="8,6">
+                <StackPanel Grid.Column="0" Spacing="2">
+                  <TextBlock Text="{Binding Name}"
+                             TextTrimming="CharacterEllipsis" />
+                  <TextBlock Text="{Binding Type}"
+                             FontSize="11"
+                             Opacity="0.65"
+                             TextTrimming="CharacterEllipsis" />
+                </StackPanel>
+                <TextBlock Grid.Column="1"
+                           Text="{Binding SizeText}"
+                           FontSize="11"
+                           Opacity="0.7"
+                           VerticalAlignment="Center"
+                           Margin="8,0,0,0" />
+              </Grid>
+            </DataTemplate>
+          </ListBox.ItemTemplate>
+        </ListBox>
+      </Border>
+    </Grid>
+  </Grid>
+</UserControl>

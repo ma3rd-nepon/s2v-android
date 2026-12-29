@@ -1,0 +1,59 @@
+using ValveResourceFormat.ResourceTypes;
+using Entity = ValveResourceFormat.ResourceTypes.EntityLump.Entity;
+
+namespace ValveResourceFormat.Renderer.Entities;
+
+/// <summary>
+/// Replacements a spawn group supplies for the markers compiled into entity names: <c>[PR#]</c>
+/// becomes <see cref="Parent"/> and <c>&amp;0000</c> becomes <see cref="Local"/>. A map and anything it
+/// loads by plain reference leave both empty, which drops the markers.
+/// </summary>
+/// <param name="Parent">Replaces <c>[PR#]</c>.</param>
+/// <param name="Local">Replaces <c>&amp;0000</c>.</param>
+public readonly record struct EntityNameFixup(string Parent, string Local)
+{
+    /// <summary>Gets the fixup that only drops the markers.</summary>
+    public static EntityNameFixup None { get; } = new(string.Empty, string.Empty);
+
+    /// <summary>Replaces the first of each marker in a name.</summary>
+    public string Apply(string name) => EntityLump.ApplyNameFixup(name, Parent, Local);
+
+    /// <summary>
+    /// Gets the keyvalues with every top level string fixed up, or <paramref name="data"/> itself when none
+    /// holds a marker.
+    /// </summary>
+    /// <remarks>
+    /// Nested values are left alone: only their strings typed as entity names would be fixed, and parsed
+    /// keyvalues no longer carry that type.
+    /// </remarks>
+    public Entity Apply(Entity data)
+    {
+        ArgumentNullException.ThrowIfNull(data);
+
+        Entity? fixedUp = null;
+
+        foreach (var (key, value) in data.Properties)
+        {
+            // The same instance comes back when there is nothing to replace
+            if (value.ValueType == KVValueType.String && (string)value is var authored && Apply(authored) is var name && !ReferenceEquals(name, authored))
+            {
+                fixedUp ??= Copy(data);
+                fixedUp[key] = name;
+            }
+        }
+
+        return fixedUp ?? data;
+    }
+
+    private static Entity Copy(Entity data)
+    {
+        var copy = new Entity { ParentLump = data.ParentLump };
+
+        foreach (var (key, value) in data.Properties)
+        {
+            copy[key] = value;
+        }
+
+        return copy;
+    }
+}

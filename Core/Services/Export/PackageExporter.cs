@@ -1,0 +1,656 @@
+using System.Collections.Frozen;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using GUI.Types.PackageViewer;
+using GUI.Utils;
+using ValvePak;
+using ValveResourceFormat;
+using ValveResourceFormat.IO;
+using ValveResourceFormat.ResourceTypes;
+
+namespace GUI.Types.Exporter
+{
+    /// <summary>
+    /// Extracts or decompiles package entries to a folder while reporting progress to a <see cref="GenericProgressForm"/>.
+    /// </summary>
+    class PackageExporter
+    {
+        private class FileTypeToExtract
+        {
+            public string? OutputFormat;
+            public int Count = 1;
+        }
+
+        // Small files are written in a couple of chunks anyway, so reserving space up front only helps for large ones
+        private const int PreallocationThreshold = 1024 * 1024;
+
+        // When decompiling, parents go first so that anything they pull in (and export themselves) is skipped later
+        private static readonly FrozenDictionary<string, int> ExtractOrder = new List<ResourceType>
+        {
+            ResourceType.Map,
+            ResourceType.World,
+            ResourceType.WorldNode,
+            ResourceType.Model,
+            ResourceType.Mesh,
+            ResourceType.AnimationGroup,
+            ResourceType.Animation,
+            ResourceType.Sequence,
+            ResourceType.Morph,
+
+            ResourceType.Material,
+            ResourceType.Texture,
+        }.Select(static (type, index) => (Key: type.GetExtension() + GameFileLoader.CompiledFileSuffix, Index: index))
+        .ToFrozenDictionary(static x => x.Key, static x => x.Index);
+
+        /// <param name="OutputPath">Where the file goes, relative to the chosen folder, using '/' separators.</param>
+        private record struct QueuedFile(PackageEntry Entry, string OutputPath);
+
+        private readonly bool decompile;
+        private readonly ExportData exportData;
+        private readonly Dictionary<string, FileTypeToExtract> fileTypesToExtract = [];
+        private readonly List<QueuedFile> filesToExtract = [];
+        private readonly HashSet<PackageEntry> queuedEntries = [];
+        private readonly HashSet<string> queuedOutputPaths = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> extractedFiles = [];
+        private string? path;
+        private string? lastCreatedDirectory;
+        private int processed;
+        private int filesFailedToExport;
+        private Exception? firstFailure;
+        private string? firstFailedFile;
+        private IProgressDialog? progress;
+        private GltfModelExporter? gltfExporter;
+
+        private string OutputPath => path ?? throw new InvalidOperationException("Path must be set before extracting files");
+
+        public PackageExporter(ExportData exportData, string? path, bool decompile)
+        {
+            this.exportData = exportData;
+            this.path = path;
+            this.decompile = decompile;
+        }
+
+        /// <summary>
+        /// Queues a selected file or folder for extraction.
+        /// </summary>
+        /// <param name="item">The selected file or folder.</param>
+        /// <param name="includeSubfolders">Whether to recurse into the subfolders of a selected folder, or only take the files directly inside it.</param>
+        /// <param name="keepPackageStructure">Whether files keep their full package path, or are placed relative to the selection
+        /// (a selected file lands directly in the output folder, a selected folder keeps only its own name and contents).</param>
+        public void QueueSelection(IBetterBaseItem item, bool includeSubfolders, bool keepPackageStructure)
+        {
+            if (item.PackageEntry != null)
+            {
+                QueueFile(item.PackageEntry, keepPackageStructure ? item.PackageEntry.GetFullPath() : item.PackageEntry.GetFileName());
+            }
+            else if (item.PkgNode != null)
+            {
+                var relativeFolder = keepPackageStructure || item.PkgNode.Parent == null ? string.Empty : item.PkgNode.Name;
+                QueueFolder(item.PkgNode, includeSubfolders, keepPackageStructure, relativeFolder);
+            }
+        }
+
+        private void QueueFolder(VirtualPackageNode folder, bool includeSubfolders, bool keepPackageStructure, string relativeFolder)
+        {
+            foreach (var file in folder.Files)
+            {
+                var outputPath = keepPackageStructure
+                    ? file.GetFullPath()
+                    : CombinePackagePath(relativeFolder, file.GetFileName());
+
+                QueueFile(file, outputPath);
+            }
+
+            if (!includeSubfolders)
+            {
+                return;
+            }
+
+            foreach (var (name, subfolder) in folder.Folders)
+            {
+                QueueFolder(subfolder, includeSubfolders, keepPackageStructure, CombinePackagePath(relativeFolder, name));
+            }
+        }
+
+        private void QueueFile(PackageEntry file, string outputPath)
+        {
+            // A folder and files inside it can be selected together
+            if (!queuedEntries.Add(file))
+            {
+                return;
+            }
+
+            if (fileTypesToExtract.TryGetValue(file.TypeName, out var fileType))
+            {
+                fileType.Count++;
+            }
+            else
+            {
+                fileTypesToExtract[file.TypeName] = new FileTypeToExtract(); // Type to be filled in later
+            }
+
+            filesToExtract.Add(new QueuedFile(file, GetUniqueOutputPath(outputPath)));
+        }
+
+        // Without the package structure, files with the same name from different folders would overwrite each other
+        private string GetUniqueOutputPath(string outputPath)
+        {
+            if (queuedOutputPaths.Add(outputPath))
+            {
+                return outputPath;
+            }
+
+            var directory = Path.GetDirectoryName(outputPath)?.Replace(Path.DirectorySeparatorChar, Package.DirectorySeparatorChar) ?? string.Empty;
+            var name = Path.GetFileNameWithoutExtension(outputPath);
+            var extension = Path.GetExtension(outputPath);
+
+            for (var suffix = 2; ; suffix++)
+            {
+                var candidate = CombinePackagePath(directory, $"{name} ({suffix}){extension}");
+
+                if (queuedOutputPaths.Add(candidate))
+                {
+                    return candidate;
+                }
+            }
+        }
+
+        private static string CombinePackagePath(string folder, string name)
+            => folder.Length == 0 ? name : $"{folder}{Package.DirectorySeparatorChar}{name}";
+
+        /// <summary>
+        /// Asks for output types and a destination folder, then extracts all queued files behind a modal progress dialog.
+        /// </summary>
+        public void ExecuteMultipleFileExtract()
+        {
+            if (filesToExtract.Count == 0)
+            {
+                _ = PlatformServices.RequireInteraction().ShowMessageAsync("There are no files to extract.", "Failed to extract", MessageIcon.Warning);
+                return;
+            }
+
+            if (decompile && !ShowTypesDialog())
+            {
+                return;
+            }
+
+            var selectedPath = PlatformServices.RequireInteraction().PickFolder("Choose which folder to extract files to", FileDialogLocation.SaveDirectory);
+
+            if (selectedPath == null)
+            {
+                return;
+            }
+
+            path = selectedPath;
+
+            // Nothing outside the export owns the files it reads, so there is nothing to wait for here
+            RunInDialog(ExtractQueuedFilesAsync, null, out _);
+        }
+
+        /// <summary>
+        /// Extracts a single already-read resource to <paramref name="outFilePath"/>, including any additional and sub files,
+        /// behind a modal progress dialog.
+        /// </summary>
+        public Task ExecuteSingleFileExtractAsync(Resource resource, string inFilePath, string outFilePath, string initialText)
+        {
+            var subfileFolder = Path.GetDirectoryName(inFilePath) ?? string.Empty;
+            RunInDialog(cancellationToken => ExtractFileAsync(resource, inFilePath, outFilePath, subfileFolder, true, cancellationToken), initialText, out var workCompletion);
+            return workCompletion;
+        }
+
+        private void RunInDialog(Func<CancellationToken, Task> work, string? initialText, out Task workCompletion)
+        {
+            using var dialog = PlatformServices.RequireInteraction().CreateProgressDialog();
+            dialog.StayOpenOnCompletion = true;
+            progress = dialog;
+
+            if (initialText != null)
+            {
+                dialog.SetProgress(initialText);
+            }
+
+            if (decompile)
+            {
+                // We need to know what files were handled by the glTF exporter
+                gltfExporter = new GltfModelExporter(new TrackingFileLoader(exportData.FileLoader))
+                {
+                    ProgressReporter = dialog,
+                };
+            }
+
+            dialog.OnProcess = async cancellationToken =>
+            {
+                await work(cancellationToken).ConfigureAwait(false);
+
+                var completedText = $"Export completed in {ProgressFormat.FormatTime(dialog.Elapsed)}";
+
+                if (filesFailedToExport > 0)
+                {
+                    var noun = filesFailedToExport == 1 ? "file" : "files";
+                    completedText += string.Create(CultureInfo.InvariantCulture, $", {filesFailedToExport} {noun} failed");
+                }
+
+                Log.Info(nameof(PackageExporter), completedText);
+                dialog.SetProgress(completedText);
+            };
+
+            dialog.ShowDialog();
+
+            // Cancelling closes the dialog right away while the work winds down, so the caller has to be handed
+            // something to wait on before it disposes what the work is still reading from.
+            workCompletion = AfterWorkStopped(dialog.WorkCompletion);
+        }
+
+        private async Task AfterWorkStopped(Task workCompletion)
+        {
+            await workCompletion.ConfigureAwait(true);
+
+            if (filesFailedToExport == 0)
+            {
+                return;
+            }
+
+            try
+            {
+                ShowFailureSummary();
+            }
+            catch (Exception e)
+            {
+                Log.Error(nameof(PackageExporter), $"Failed to show the export failure summary: {e}");
+            }
+        }
+
+        private void ShowFailureSummary()
+        {
+            Debug.Assert(firstFailure != null && firstFailedFile != null);
+
+            var noun = filesFailedToExport == 1 ? "file" : "files";
+            var text = new StringBuilder();
+            text.AppendLine(CultureInfo.InvariantCulture, $"{filesFailedToExport} {noun} failed to export, the first one was:");
+            text.AppendLine(firstFailedFile);
+            text.AppendLine(firstFailure.Message);
+
+            if (filesFailedToExport > 1)
+            {
+                var others = filesFailedToExport == 2 ? "failure is" : "failures are";
+                text.AppendLine();
+                text.AppendLine(CultureInfo.InvariantCulture, $"The other {others} listed in the console.");
+            }
+
+            var context = exportData.VrfGuiContext.GetEntryDisplayPath(firstFailedFile);
+
+            var report = new StringBuilder();
+            ErrorReport.AppendExceptionWithVersion(report, firstFailure, context);
+
+            ErrorReport.ShowDialog("Some files failed to export", text.ToString().TrimEnd(), report.ToString());
+        }
+
+        private bool ShowTypesDialog()
+        {
+            var hasVmap = fileTypesToExtract.Any(x => x.Key == "vmap_c");
+            var orderedTypes = fileTypesToExtract.OrderByDescending(x => x.Value.Count).ToList();
+            var choices = new List<OutputTypeChoice>(orderedTypes.Count);
+
+            foreach (var (typeName, type) in orderedTypes)
+            {
+                var resourceType = ResourceTypeExtensions.DetermineByFileExtension("." + typeName);
+                var firstType = resourceType != ResourceType.Unknown
+                    ? FileExtract.GetExtension(resourceType)
+                    : typeName.EndsWith(GameFileLoader.CompiledFileSuffix, StringComparison.OrdinalIgnoreCase) ? typeName[..^2] : typeName;
+
+                var outputTypes = new List<string>()
+                {
+                    "* Do not export *",
+                    firstType,
+                };
+
+                if (firstType is "vmdl" or "vmesh" or "vmap" or "vwrld" or "vwnod" or "vnmclip" or "vnmskel")
+                {
+                    outputTypes.Add("gltf");
+                    outputTypes.Add("glb");
+                }
+                else if (firstType == "vtex")
+                {
+                    outputTypes.Insert(1, "image");
+                }
+                else if (firstType == "vsnd")
+                {
+                    outputTypes.Insert(1, "sound");
+                }
+
+                // Select first suggested type, the 0th item is always "do not export"
+                // For folders containing a map, default to "do not export", except for the map itself.
+                var selectedIndex = hasVmap
+                    ? firstType is "vmap" ? 1 : 0
+                    : 1;
+
+                choices.Add(new OutputTypeChoice(typeName, type.Count, outputTypes, selectedIndex));
+            }
+
+            var selectedIndexes = PlatformServices.RequireInteraction().PickOutputTypes(choices);
+
+            if (selectedIndexes == null)
+            {
+                return false;
+            }
+
+            for (var i = 0; i < orderedTypes.Count; i++)
+            {
+                var selectedIndex = selectedIndexes[i];
+                var (typeName, type) = orderedTypes[i];
+
+                // TODO: Remember last selected value in settings?
+                type.OutputFormat = selectedIndex <= 0 || selectedIndex >= choices[i].OutputTypes.Count
+                    ? null
+                    : choices[i].OutputTypes[selectedIndex];
+            }
+
+            return true;
+        }
+
+        private async Task ExtractQueuedFilesAsync(CancellationToken cancellationToken)
+        {
+            Debug.Assert(progress != null);
+
+            Log.Info(nameof(PackageExporter), $"Folder export started to \"{path}\"");
+
+            processed = 0;
+            progress.SetBarMax(filesToExtract.Count);
+
+            var outputPath = OutputPath;
+            var currentPackage = exportData.VrfGuiContext.CurrentPackage;
+
+            if (currentPackage == null)
+            {
+                ReportFailure(exportData.VrfGuiContext.FileName, new InvalidOperationException("The package is not available, cannot extract files"));
+                return;
+            }
+
+            // Within each type, read the package in storage order to avoid seeking back and forth between entries
+            var files = filesToExtract
+                .OrderBy(file => decompile ? ExtractOrder.GetValueOrDefault(file.Entry.TypeName, ExtractOrder.Count) : 0)
+                .ThenBy(static file => file.Entry.ArchiveIndex)
+                .ThenBy(static file => file.Entry.Offset);
+
+            foreach (var (packageFile, relativeOutPath) in files)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                progress.SetBarValue(++processed);
+
+                string? outputFormat = null;
+
+                if (decompile && fileTypesToExtract.TryGetValue(packageFile.TypeName, out var outputType))
+                {
+                    if (outputType.OutputFormat == null)
+                    {
+                        // Skip this file type
+                        continue;
+                    }
+
+                    outputFormat = outputType.OutputFormat;
+                }
+
+                var fileFullName = packageFile.GetFullPath();
+
+                // Materials pull their textures in as images, but an explicit vtex choice still wants the vtex itself
+                if (outputFormat != "vtex" && extractedFiles.Contains(fileFullName))
+                {
+                    continue;
+                }
+
+                progress.SetProgress(fileFullName);
+
+                var outFilePath = Path.Join(outputPath, relativeOutPath);
+
+                if (outputFormat != null)
+                {
+                    outFilePath = Path.ChangeExtension(outFilePath, outputFormat);
+                }
+
+                try
+                {
+                    EnsureDirectoryExists(outFilePath);
+
+                    using var stream = currentPackage.GetMemoryMappedStreamIfPossible(packageFile);
+
+                    if (!decompile || !packageFile.TypeName.EndsWith(GameFileLoader.CompiledFileSuffix, StringComparison.Ordinal))
+                    {
+                        // Extract as is
+                        using var outStream = new FileStream(outFilePath, new FileStreamOptions
+                        {
+                            Mode = FileMode.Create,
+                            Access = FileAccess.Write,
+                            Options = FileOptions.Asynchronous,
+                            PreallocationSize = packageFile.TotalLength >= PreallocationThreshold ? packageFile.TotalLength : 0,
+                        });
+                        await stream.CopyToAsync(outStream, cancellationToken).ConfigureAwait(false);
+
+                        continue;
+                    }
+
+                    using var resource = new Resource
+                    {
+                        FileName = fileFullName,
+                    };
+
+                    resource.Read(stream);
+
+                    var subfileFolder = Path.GetDirectoryName(relativeOutPath) ?? string.Empty;
+                    await ExtractFileAsync(resource, fileFullName, outFilePath, subfileFolder, false, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception e) when (e is not OperationCanceledException)
+                {
+                    ReportFailure(fileFullName, e);
+                }
+            }
+        }
+
+        private void ReportFailure(string fileName, Exception exception)
+        {
+            filesFailedToExport++;
+
+            if (firstFailure == null)
+            {
+                firstFailure = exception;
+                firstFailedFile = fileName;
+            }
+
+            Log.Error(nameof(PackageExporter), $"Failed to extract '{fileName}': {exception}");
+        }
+
+        /// <param name="subfileFolder">Folder relative to the output path that sub files are written to, unless flattened.</param>
+        private async Task ExtractFileAsync(Resource resource, string inFilePath, string outFilePath, string subfileFolder, bool flatSubfiles, CancellationToken cancellationToken)
+        {
+            var outExtension = Path.GetExtension(outFilePath);
+
+            if (GltfModelExporter.CanExport(resource) && outExtension is ".glb" or ".gltf")
+            {
+                if (gltfExporter == null)
+                {
+                    ReportFailure(inFilePath, new InvalidOperationException("The glTF exporter is not available"));
+                    return;
+                }
+
+                try
+                {
+                    gltfExporter.Export(resource, outFilePath, cancellationToken);
+
+                    if (gltfExporter.FileLoader is TrackingFileLoader trackingFileLoader)
+                    {
+                        lock (trackingFileLoader.LoadedFilePaths)
+                        {
+                            extractedFiles.UnionWith(trackingFileLoader.LoadedFilePaths);
+                            trackingFileLoader.LoadedFilePaths.Clear();
+                        }
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception e)
+                {
+                    ReportFailure(inFilePath, e);
+                }
+
+                return;
+            }
+
+            try
+            {
+                if (outExtension == ".sound" || outExtension == ".image" || outExtension.EndsWith(GameFileLoader.CompiledFileSuffix, StringComparison.Ordinal))
+                {
+                    var extension = FileExtract.GetExtension(resource);
+
+                    if (extension != null)
+                    {
+                        outFilePath = Path.ChangeExtension(outFilePath, extension);
+                    }
+                }
+                else if (outExtension == ".vmap")
+                {
+                    flatSubfiles = false;
+                }
+
+                // Textures compiled as part of a material are exported as images only unless vtex was chosen
+                using var contentFile = resource.DataBlock is Texture
+                    ? new TextureExtract(resource) { IgnoreVtexFile = outExtension != ".vtex" }.ToContentFile()
+                    : FileExtract.Extract(resource, exportData.FileLoader, progress);
+
+                if (contentFile.Data != null)
+                {
+                    await WriteFileAsync(outFilePath, contentFile.Data, cancellationToken).ConfigureAwait(false);
+                }
+
+                await ExtractAdditionalFilesAsync(contentFile, flatSubfiles, cancellationToken).ConfigureAwait(false);
+
+                extractedFiles.Add(inFilePath);
+
+                var inFileContentRelativeFolder = flatSubfiles ? string.Empty : subfileFolder;
+
+                await ExtractSubfilesAsync(inFileContentRelativeFolder, contentFile, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception e)
+            {
+                ReportFailure(inFilePath, e);
+            }
+        }
+
+        private async Task ExtractAdditionalFilesAsync(ContentFile contentFile, bool flatSubfiles, CancellationToken cancellationToken)
+        {
+            foreach (var additionalFile in contentFile.AdditionalFiles)
+            {
+                extractedFiles.Add(additionalFile.FileName + GameFileLoader.CompiledFileSuffix);
+                var fileNameOut = additionalFile.FileName;
+                var flattenThis = flatSubfiles && !additionalFile.KeepFullPath;
+
+                if (additionalFile.Data != null)
+                {
+                    if (flattenThis)
+                    {
+                        fileNameOut = Path.GetFileName(fileNameOut);
+                    }
+
+                    await WriteAssetFileAsync(fileNameOut, additionalFile.Data, cancellationToken).ConfigureAwait(false);
+                }
+
+                var contentRelativeFolder = flattenThis ? string.Empty : Path.GetDirectoryName(fileNameOut) ?? string.Empty;
+
+                await ExtractSubfilesAsync(contentRelativeFolder, additionalFile, cancellationToken).ConfigureAwait(false);
+                await ExtractAdditionalFilesAsync(additionalFile, flatSubfiles, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        private async Task ExtractSubfilesAsync(string contentRelativeFolder, ContentFile contentFile, CancellationToken cancellationToken)
+        {
+            foreach (var contentSubFile in contentFile.SubFiles)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                contentSubFile.FileName = ContentFile.JoinSubFileName(contentRelativeFolder, contentSubFile.FileName);
+
+                if (extractedFiles.Contains(contentSubFile.FileName))
+                {
+                    continue;
+                }
+
+                if (contentSubFile.Extract == null)
+                {
+                    ReportFailure(contentSubFile.FileName, new InvalidOperationException("The subfile has no extract function"));
+                    continue;
+                }
+
+                byte[] subFileData;
+                try
+                {
+                    subFileData = contentSubFile.Extract.Invoke();
+                }
+                catch (Exception e) when (e is not OperationCanceledException)
+                {
+                    ReportFailure(contentSubFile.FileName, e);
+                    continue;
+                }
+
+                if (subFileData.Length > 0)
+                {
+                    extractedFiles.Add(contentSubFile.FileName);
+                    await WriteAssetFileAsync(contentSubFile.FileName, subFileData, cancellationToken).ConfigureAwait(false);
+                }
+            }
+        }
+
+        private Task WriteAssetFileAsync(string assetName, byte[] data, CancellationToken cancellationToken)
+        {
+            progress?.SetProgress($"+ {assetName}");
+            return WriteFileAsync(CombineAssetFolder(OutputPath, assetName), data, cancellationToken);
+        }
+
+        private Task WriteFileAsync(string outFilePath, byte[] data, CancellationToken cancellationToken)
+        {
+            EnsureDirectoryExists(outFilePath);
+            return File.WriteAllBytesAsync(outFilePath, data, cancellationToken);
+        }
+
+        private void EnsureDirectoryExists(string outFilePath)
+        {
+            ContentFile.GetPathInsideRoot(OutputPath, Path.GetRelativePath(OutputPath, outFilePath));
+
+            var directory = Path.GetDirectoryName(outFilePath);
+
+            // Consecutive files usually share a folder, so avoid hitting the filesystem for each one
+            if (directory == null || directory == lastCreatedDirectory)
+            {
+                return;
+            }
+
+            Directory.CreateDirectory(directory);
+            lastCreatedDirectory = directory;
+        }
+
+        private static string CombineAssetFolder(string userFolder, string assetName)
+        {
+            var normalized = userFolder.Replace(Path.DirectorySeparatorChar, '/');
+
+            // Chop the longest run of leading asset folders that the user folder already ends with
+            for (var slash = assetName.LastIndexOf('/', StringComparison.Ordinal); slash > 0; slash = assetName.LastIndexOf('/', slash - 1, StringComparison.Ordinal))
+            {
+                if (normalized.AsSpan().EndsWith(assetName.AsSpan(0, slash))
+                    && (normalized.Length == slash || normalized[normalized.Length - slash - 1] == '/'))
+                {
+                    return Path.Join(userFolder, assetName[(slash + 1)..]);
+                }
+            }
+
+            return Path.Join(userFolder, assetName);
+        }
+    }
+}

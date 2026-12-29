@@ -1,0 +1,84 @@
+# ===== .NET Build & Compiler Outputs =====
+[Bb]in/
+[Oo]bj/
+[Dd]ebug/
+[Dd]ebugPublic/
+[Rr]elease/
+[Rr]eleases/
+x64/
+x86/
+[Aa][Rr][Mm]/
+[Aa][Rr][Mm]64/
+bld/
+artifacts/
+*.pdb
+*.ilk
+*.meta
+*.obj
+*.pch
+*.tmp
+*.tmp_proj
+*.log
+*.tlog
+*.vspscc
+*.vssscc
+*.binlog
+
+# ===== IDE / User-specific =====
+.vs/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+*.userprefs
+*.DotSettings.user
+.idea/
+.vscode/
+
+# ===== NuGet =====
+**/[Pp]ackages/*
+!**/[Pp]ackages/build/
+project.lock.json
+project.fragment.lock.json
+*.nupkg
+*.snupkg
+
+# ===== Mobile / Android =====
+.gradle/
+.kotlin/
+.cxx/
+.externalNativeBuild/
+captures/
+.android/
+local.properties
+keystore.properties
+signing.properties
+*.keystore
+*.jks
+*.apk
+*.aab
+*.ipa
+*.app
+*.mobileprovision
+*.p12
+*.cer
+
+# ===== Secrets =====
+*.key
+*.pem
+*.pfx
+*.p8
+*.p7b
+*.der
+.env
+.env.*
+!.env.example
+secrets.json
+
+# ===== OS =====
+.DS_Store
+Thumbs.db
+
+# ===== Source Code =====
+BS2V-source-code/
+s2v.png

@@ -1,0 +1,10 @@
+<Solution>
+  <Project Path="Core/S2V.Core.csproj" />
+  <Project Path="Rendering/S2V.Rendering.csproj" />
+  <Project Path="Build/SourceGenerators/SourceGenerators.csproj" />
+  <Project Path="Platform/Desktop/S2V.Platform.Desktop.csproj" />
+  <Project Path="Platform/Android/S2V.Platform.Android.csproj" />
+  <Project Path="Desktop/S2V.Desktop.csproj" />
+  <Project Path="Mobile/S2V.Mobile/S2V.Mobile.csproj" />
+  <Project Path="Mobile/S2V.Mobile.Android/S2V.Mobile.Android.csproj" />
+</Solution>

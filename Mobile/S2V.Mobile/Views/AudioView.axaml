@@ -1,0 +1,19 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:vm="using:S2V.Mobile.ViewModels"
+             mc:Ignorable="d"
+             d:DesignWidth="412"
+             d:DesignHeight="800"
+             x:Class="S2V.Mobile.Views.AudioView"
+             x:DataType="vm:AudioViewModel">
+  <StackPanel Margin="16" Spacing="12">
+    <TextBlock Text="Audio player"
+               FontSize="24"
+               FontWeight="SemiBold" />
+    <TextBlock Text="Placeholder for audio playback and transport controls."
+               TextWrapping="Wrap"
+               Opacity="0.75" />
+  </StackPanel>
+</UserControl>

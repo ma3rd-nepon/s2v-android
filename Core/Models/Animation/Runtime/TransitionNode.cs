@@ -1,0 +1,876 @@
+using System.Diagnostics;
+using ValveKeyValue;
+using Transform = ValveResourceFormat.ResourceTypes.ModelAnimation.FrameBone;
+
+namespace ValveResourceFormat.Animation
+{
+    partial class TransitionNode
+    {
+        enum SourceType
+        {
+            State,
+            Transition,
+            CachedPose,
+            OffState,
+        }
+
+        public struct StartOptions(GraphPoseNodeResult sourceNodeResult)
+        {
+            public GraphPoseNodeResult SourceNodeResult = sourceNodeResult;
+            public SyncTrackTimeRange? UpdateRange;
+            public PoseNode? SourceNode;
+            public bool IsSourceTransition;
+            public bool StartCachingSourcePose;
+        };
+
+        PoseNode? SourceNode;
+        StateNode TargetStateNode;
+        FloatValueNode? DurationOverrideNode;
+        FloatValueNode? EventOffsetOverrideNode;
+        BoneMaskValueNode? StartBoneMaskNode;
+        IDValueNode? TargetSyncIDNode;
+        SyncTrack? blendedSyncTrack;
+        readonly SyncTrack ownedSyncTrack = SyncTrack.CreateBlendScratch();
+        float TransitionProgress;
+        float TransitionDuration; // This is either time in seconds, or percentage of the sync track
+        float SyncEventOffset;
+        float BlendWeight;
+        float BlendedDuration;
+        SourceType Type;
+        BoneMaskTaskList BoneMaskTaskList;
+        float[] startBoneMaskWeights = [];
+        int cachedPoseBufferID = -1;
+
+        // Whether the file stores the mask hold time rather than the bone mask blend in time
+        internal bool HasMaskHoldTime { get; private set; }
+
+        partial void OnLoaded(KVObject data)
+        {
+            HasMaskHoldTime = data.ContainsKey("m_maskHoldTimePercentage");
+        }
+
+        // Scratch layer context for the target state
+        readonly LayerContext targetLayerContext = new();
+
+        public override SyncTrack SyncTrack => blendedSyncTrack ?? TargetStateNode?.SyncTrack ?? SyncTrack.Default;
+
+        public bool IsSourceAState => Type == SourceType.State;
+        public bool IsSourceTransition => Type == SourceType.Transition;
+        public bool IsSourceACachedPose => Type == SourceType.CachedPose;
+        public bool IsSourceAnOffState => Type == SourceType.OffState;
+        public bool IsSourceACachedPoseOrOffState => Type is SourceType.CachedPose or SourceType.OffState;
+        public float ProgressPercentage => TransitionProgress;
+
+        bool SourceHasPose => !IsSourceAnOffState && !(IsSourceAState && !GetSourceStateNode().IsValid);
+
+        // A side without a pose of its own takes no part in the blend; the layer weight fades it instead
+        void BlendResultPoses(GraphContext ctx, ReadOnlySpan<Transform> sourcePose, ReadOnlySpan<Transform> targetPose, Span<Transform> resultPose)
+        {
+            if (!SourceHasPose)
+            {
+                targetPose.CopyTo(resultPose);
+            }
+            else if (!TargetStateNode.IsValid)
+            {
+                sourcePose.CopyTo(resultPose);
+            }
+            else
+            {
+                BlendPoses(ctx, sourcePose, targetPose, resultPose);
+            }
+        }
+
+        // With m_maskHoldTimePercentage the mask holds the source pose, then blends out.
+        // Without it the masked bones blend in first, then the mask blends out.
+        void BlendPoses(GraphContext ctx, ReadOnlySpan<Transform> sourcePose, ReadOnlySpan<Transform> targetPose, Span<Transform> resultPose)
+        {
+            if (StartBoneMaskNode == null)
+            {
+                Blender.Blend(sourcePose, targetPose, BlendWeight, resultPose);
+                return;
+            }
+
+            float poseBlendWeight;
+            float boneMaskBlendWeight;
+            if (!HasMaskHoldTime)
+            {
+                var blendInPercentage = BoneMaskBlendInTimePercentage.Value;
+
+                if (TransitionProgress >= blendInPercentage)
+                {
+                    poseBlendWeight = 1f;
+                    boneMaskBlendWeight = (TransitionProgress - blendInPercentage) / (1f - blendInPercentage);
+                }
+                else
+                {
+                    poseBlendWeight = TransitionProgress / blendInPercentage;
+                    boneMaskBlendWeight = 0f;
+                }
+
+                // A full pose weight takes the target regardless of the mask
+                if (poseBlendWeight >= 1f)
+                {
+                    Blender.Blend(sourcePose, targetPose, 1f, resultPose);
+                    return;
+                }
+            }
+            else if (GetOption(TransitionOptionsType.MaskModeIsSnapToTargetPose))
+            {
+                poseBlendWeight = 1f;
+                boneMaskBlendWeight = BlendWeight;
+            }
+            else
+            {
+                var holdTime = MaskHoldTimePercentage.Value;
+                poseBlendWeight = BlendWeight;
+
+                if (TransitionProgress < holdTime)
+                {
+                    boneMaskBlendWeight = 0f;
+                }
+                else if (holdTime >= 1f)
+                {
+                    boneMaskBlendWeight = 1f;
+                }
+                else
+                {
+                    boneMaskBlendWeight = (TransitionProgress - holdTime) / (1f - holdTime);
+                }
+            }
+
+            BoneMaskTaskList.CopyFrom(StartBoneMaskNode.GetValue(ctx));
+            BoneMaskTaskList.BlendToGeneratedMask(1f, boneMaskBlendWeight);
+            BoneMaskTaskList.GenerateBoneMask(ctx.Skeleton, ctx.BoneMaskPool, startBoneMaskWeights);
+
+            Blender.BlendMasked(sourcePose, targetPose, poseBlendWeight, startBoneMaskWeights, resultPose);
+        }
+
+        public bool GetOption(TransitionOptionsType option)
+        {
+            // The options enum stores bit indices, not masks
+            return TransitionOptions.IsFlagSet(1u << (int)option);
+        }
+
+        public bool IsSynchronized => GetOption(TransitionOptionsType.Synchronized);
+
+        public StateNode GetSourceStateNode()
+        {
+            Debug.Assert(IsSourceAState && SourceNode is StateNode);
+            return (StateNode)SourceNode;
+        }
+
+        public TransitionNode GetSourceTransitionNode()
+        {
+            Debug.Assert(IsSourceTransition && SourceNode is TransitionNode);
+            return (TransitionNode)SourceNode;
+        }
+
+        public override void Instantiate(GraphContext ctx)
+        {
+            base.Instantiate(ctx);
+
+            ctx.SetNodeFromIndex(TargetStateNodeIdx, ref TargetStateNode);
+            ctx.SetOptionalNodeFromIndex(DurationOverrideNodeIdx, ref DurationOverrideNode);
+            ctx.SetOptionalNodeFromIndex(TimeOffsetOverrideNodeIdx, ref EventOffsetOverrideNode);
+            ctx.SetOptionalNodeFromIndex(StartBoneMaskNodeIdx, ref StartBoneMaskNode);
+            if (StartBoneMaskNode != null)
+            {
+                startBoneMaskWeights = new float[ctx.Graph.ParentSpaceReferencePose.Length];
+            }
+            ctx.SetOptionalNodeFromIndex(TargetSyncIDNodeIdx, ref TargetSyncIDNode);
+        }
+
+        protected override void InitializeInternal(GraphContext ctx, SyncTrackTime initialTime)
+        {
+            base.InitializeInternal(ctx, initialTime);
+            SyncEventOffset = 0f;
+
+            // Reset transition duration and progress; the override value node is only alive for the read
+            if (DurationOverrideNode != null)
+            {
+                DurationOverrideNode.Initialize(ctx);
+                TransitionDuration = Math.Clamp(DurationOverrideNode.GetValue(ctx), 0f, 10f);
+                DurationOverrideNode.Shutdown(ctx);
+            }
+            else
+            {
+                TransitionDuration = DurationSeconds; // From definition (parsed from file)
+            }
+
+            TransitionProgress = 0f;
+            BlendWeight = 0f;
+        }
+
+        protected override void ShutdownInternal(GraphContext ctx)
+        {
+            if (cachedPoseBufferID != -1)
+            {
+                ctx.DestroyCachedPose(cachedPoseBufferID);
+                cachedPoseBufferID = -1;
+            }
+
+            TargetStateNode.SetTransitioningState(StateNode.TransitionState.None);
+            CurrentTime = 1f;
+
+            if (SourceNode != null)
+            {
+                if (IsSourceTransition)
+                {
+                    EndSourceTransition(ctx);
+                }
+
+                SourceNode.Shutdown(ctx);
+                SourceNode = null;
+            }
+            else
+            {
+                Debug.Assert(TransitionDuration == 0.0f || IsSourceACachedPoseOrOffState);
+            }
+
+            base.ShutdownInternal(ctx);
+        }
+
+        // Everything the target state contributes to the layer goes into a scratch context, which
+        // EndTargetLayerContext blends with the source context it returns
+        LayerContext? BeginTargetLayerContext(GraphContext ctx)
+        {
+            if (!ctx.IsInLayer)
+            {
+                return null;
+            }
+
+            var sourceLayerContext = ctx.LayerContext;
+            targetLayerContext.Reset();
+            ctx.LayerContext = targetLayerContext;
+
+            return sourceLayerContext;
+        }
+
+        void EndTargetLayerContext(GraphContext ctx, LayerContext? sourceLayerContext)
+        {
+            if (!ctx.IsInLayer || sourceLayerContext == null)
+            {
+                return;
+            }
+
+            // Calculate the new layer weights based on the transition progress
+            UpdateLayerContext(sourceLayerContext, targetLayerContext);
+
+            ctx.LayerContext = sourceLayerContext;
+        }
+
+        // The override value node is only alive for the read
+        float ReadSyncEventOffset(GraphContext ctx)
+        {
+            if (EventOffsetOverrideNode == null)
+            {
+                return TimeOffset;
+            }
+
+            EventOffsetOverrideNode.Initialize(ctx);
+            var offset = EventOffsetOverrideNode.GetValue(ctx);
+            EventOffsetOverrideNode.Shutdown(ctx);
+
+            return offset;
+        }
+
+        void UpdateBlendedSyncTrack(SyncTrack sourceSyncTrack, SyncTrackTimeRange range)
+        {
+            var targetSyncTrack = TargetStateNode.SyncTrack;
+            ownedSyncTrack.SetToBlendOf(sourceSyncTrack, targetSyncTrack, BlendWeight);
+            blendedSyncTrack = ownedSyncTrack;
+
+            BlendedDuration = SyncTrack.CalculateDurationSynchronized(SourceNode!.Duration, TargetStateNode.Duration, sourceSyncTrack.NumEvents, targetSyncTrack.NumEvents, blendedSyncTrack.NumEvents, BlendWeight);
+            PreviousTime = blendedSyncTrack.GetPercentageThrough(range.StartTime);
+            CurrentTime = blendedSyncTrack.GetPercentageThrough(range.EndTime);
+        }
+
+        void StartCachingSourcePose(GraphContext ctx)
+        {
+            Debug.Assert(cachedPoseBufferID == -1);
+            cachedPoseBufferID = ctx.CreateCachedPose();
+        }
+
+        /// <summary>
+        /// Called before a new (forced) transition starts. This in-flight transition switches to a
+        /// cached-pose source if the source state is about to become the new target state, or starts caching
+        /// the source pose if a forceable transition back to the source state may follow.
+        /// </summary>
+        public void NotifyNewTransitionStarting(GraphContext ctx, StateNode targetStateNode, List<StateNode> forceableFutureTargetStatesUsingCachedPoses)
+        {
+            if (IsSourceTransition)
+            {
+                var sourceTransitionNode = GetSourceTransitionNode();
+
+                // If the source transition is to the new target state, we need to cancel the transition and use the cached pose
+                var sourceTransitionTargetState = sourceTransitionNode.TargetStateNode;
+                if (sourceTransitionTargetState == targetStateNode)
+                {
+                    Type = cachedPoseBufferID != -1 ? SourceType.CachedPose : SourceType.OffState;
+
+                    // We also need to explicitly shutdown the source transition target state as by default we dont shutdown target states when shutting down a transition
+                    sourceTransitionTargetState.Shutdown(ctx);
+
+                    sourceTransitionNode.Shutdown(ctx);
+                    SourceNode = null;
+                }
+                // If the source transition is to a future forceable state, we need to cache the result
+                else if (cachedPoseBufferID == -1 && forceableFutureTargetStatesUsingCachedPoses.Contains(sourceTransitionTargetState))
+                {
+                    StartCachingSourcePose(ctx);
+                }
+            }
+            else if (IsSourceAState)
+            {
+                if (SourceNode == targetStateNode)
+                {
+                    var sourceState = GetSourceStateNode();
+                    Type = cachedPoseBufferID != -1 ? SourceType.CachedPose : SourceType.OffState;
+
+                    sourceState.Shutdown(ctx);
+                    SourceNode = null;
+                }
+                else if (cachedPoseBufferID == -1 && forceableFutureTargetStatesUsingCachedPoses.Contains(GetSourceStateNode()))
+                {
+                    StartCachingSourcePose(ctx);
+                }
+            }
+            // else: source is already a cached pose or off state - do nothing
+
+            //-------------------------------------------------------------------------
+
+            // If the source is still a transition node, notify it that we are starting a new transition
+            if (IsSourceTransition)
+            {
+                GetSourceTransitionNode().NotifyNewTransitionStarting(ctx, targetStateNode, forceableFutureTargetStatesUsingCachedPoses);
+            }
+        }
+
+        /// <summary>
+        /// Lerps the source layer context towards the target state's layer context by the transition
+        /// blend weight.
+        /// </summary>
+        void UpdateLayerContext(LayerContext sourceAndResultLayerContext, LayerContext targetContext)
+        {
+            // Update layer weights
+            //-------------------------------------------------------------------------
+
+            sourceAndResultLayerContext.Weight = MathUtils.Lerp(sourceAndResultLayerContext.Weight, targetContext.Weight, BlendWeight);
+            sourceAndResultLayerContext.RootMotionWeight = MathUtils.Lerp(sourceAndResultLayerContext.RootMotionWeight, targetContext.RootMotionWeight, BlendWeight);
+
+            // Update final bone mask
+            //-------------------------------------------------------------------------
+
+            if (sourceAndResultLayerContext.MaskTaskList.HasTasks && targetContext.MaskTaskList.HasTasks)
+            {
+                sourceAndResultLayerContext.MaskTaskList.BlendTo(targetContext.MaskTaskList, BlendWeight);
+            }
+            else // Only one bone mask is set
+            {
+                if (sourceAndResultLayerContext.MaskTaskList.HasTasks)
+                {
+                    // Keep the source mask from the source state while blending out
+                    if (TargetStateNode.IsOffState)
+                    {
+                        // Do nothing
+                    }
+                    else // Blend to no bone mask (all weights = 1.0f)
+                    {
+                        sourceAndResultLayerContext.MaskTaskList.BlendToGeneratedMask(1f, BlendWeight);
+                    }
+                }
+                else if (targetContext.MaskTaskList.HasTasks)
+                {
+                    // Keep the target bone mask on the whole way through the blend
+                    if (SourceNode != null && IsSourceAState && GetSourceStateNode().IsOffState)
+                    {
+                        sourceAndResultLayerContext.MaskTaskList = targetContext.MaskTaskList;
+                    }
+                    else // Blend from no mask (from all weights = 1.0f)
+                    {
+                        sourceAndResultLayerContext.MaskTaskList = targetContext.MaskTaskList;
+                        sourceAndResultLayerContext.MaskTaskList.BlendFromGeneratedMask(1f, BlendWeight);
+                    }
+                }
+            }
+        }
+
+        public GraphPoseNodeResult InitializeTargetStateAndUpdateTransition(GraphContext ctx, StartOptions options)
+        {
+            Debug.Assert(options.SourceNode != null);
+            Debug.Assert(SourceNode == null && IsInitialized);
+
+            SourceNode = options.SourceNode;
+            Type = options.IsSourceTransition ? SourceType.Transition : SourceType.State;
+
+            if (options.StartCachingSourcePose)
+            {
+                StartCachingSourcePose(ctx);
+            }
+
+            var sourceNodeResult = options.SourceNodeResult;
+
+            var sourceLayerContext = BeginTargetLayerContext(ctx);
+
+            if (cachedPoseBufferID != -1 && sourceNodeResult.Pose != null)
+            {
+                sourceNodeResult.Pose.CopyTo(ctx.GetCachedPoseBuffer(cachedPoseBufferID), 0);
+            }
+
+            void StartTransitionOutForSource()
+            {
+                var isInstantTransition = TransitionDuration == 0f;
+
+                if (Type == SourceType.State)
+                {
+                    GetSourceStateNode().StartTransitionOut(ctx, isInstantTransition);
+                }
+                else
+                {
+                    GetSourceTransitionNode().TargetStateNode.StartTransitionOut(ctx, isInstantTransition);
+                }
+
+                if (isInstantTransition)
+                {
+                    if (IsSourceTransition)
+                    {
+                        EndSourceTransition(ctx);
+                    }
+
+                    SourceNode.Shutdown(ctx);
+                    SourceNode = null;
+                }
+            }
+
+            GraphPoseNodeResult targetNodeResult;
+            SyncTrackTimeRange? targetUpdateRange = null;
+            SyncTrack? sourceSyncTrackForBlend = null;
+
+            // Use sync events to initialize the target state
+            //-------------------------------------------------------------------------
+
+            if (IsSynchronized || options.UpdateRange != null)
+            {
+                var sourceSyncTrack = SourceNode.SyncTrack;
+                sourceSyncTrackForBlend = sourceSyncTrack;
+
+                var sourceUpdateRange = new SyncTrackTimeRange(
+                    sourceSyncTrack.GetTime(SourceNode.PreviousTime),
+                    sourceSyncTrack.GetTime(SourceNode.CurrentTime));
+
+                if (GetOption(TransitionOptionsType.ClampDuration))
+                {
+                    // Calculate the delta between the current position and the real end of the source
+                    var sourceRealEndTime = sourceSyncTrack.GetPercentageThrough(sourceSyncTrack.EndTime);
+                    var sourceCurrentTime = sourceSyncTrack.GetPercentageThrough(sourceUpdateRange.StartTime);
+
+                    var deltaToRealEnd = sourceRealEndTime > sourceCurrentTime
+                        ? sourceRealEndTime - sourceCurrentTime
+                        : 1f - (sourceCurrentTime - sourceRealEndTime);
+
+                    // If the end of the source occurs before the transition completes, clamp the duration
+                    var sourceDuration = SourceNode.Duration;
+                    if (sourceDuration > 0f)
+                    {
+                        TransitionDuration = Math.Min(TransitionDuration, sourceDuration * deltaToRealEnd);
+                    }
+                }
+
+                // Only apply the transition's sync offset when we are not part of a synced update
+                if (options.UpdateRange == null)
+                {
+                    SyncEventOffset = MathF.Floor(ReadSyncEventOffset(ctx));
+                }
+                else
+                {
+                    SyncEventOffset = 0f;
+                }
+
+                var offset = (int)SyncEventOffset;
+                targetUpdateRange = new SyncTrackTimeRange(
+                    new SyncTrackTime(sourceUpdateRange.StartTime.EventIdx + offset, sourceUpdateRange.StartTime.PercentageThrough.Value),
+                    new SyncTrackTime(sourceUpdateRange.EndTime.EventIdx + offset, sourceUpdateRange.EndTime.PercentageThrough.Value));
+
+                // Transition out, then initialize and synchronize the target
+                StartTransitionOutForSource();
+                TargetStateNode.Initialize(ctx, targetUpdateRange.Value.StartTime);
+                TargetStateNode.StartTransitionIn(ctx);
+                targetNodeResult = TargetStateNode.Update(ctx, targetUpdateRange);
+            }
+
+            // Unsynchronized Transition
+            //-------------------------------------------------------------------------
+
+            else
+            {
+                // Try get the sync event offset (note this may be in seconds based on the flags)
+                SyncEventOffset = ReadSyncEventOffset(ctx);
+
+                // Should we clamp how long the transition is active for?
+                var sourceDuration = SourceNode.Duration;
+                if (GetOption(TransitionOptionsType.ClampDuration) && sourceDuration > 0f)
+                {
+                    var remainingNodeTime = (1f - SourceNode.CurrentTime) * sourceDuration;
+                    TransitionDuration = Math.Min(TransitionDuration, remainingNodeTime);
+                }
+
+                // If we have a sync offset or need to match the source state time, seed the target time
+                var shouldMatchSourceTime = GetOption(TransitionOptionsType.MatchSourceTime);
+                if (shouldMatchSourceTime || Math.Abs(SyncEventOffset) > 1e-5f)
+                {
+                    var sourceCurrentTimeForMatch = SourceNode.CurrentTime;
+                    var sourceSyncTrack = SourceNode.SyncTrack;
+                    var sourceFromSyncTime = sourceSyncTrack.GetTime(sourceCurrentTimeForMatch);
+
+                    var targetStartEventSyncTime = new SyncTrackTime(0, 0f);
+
+                    var shouldMatchInSeconds = GetOption(TransitionOptionsType.MatchTimeInSeconds);
+                    if (shouldMatchInSeconds || GetOption(TransitionOptionsType.OffsetTimeInSeconds))
+                    {
+                        var sourceCurrentTimeSeconds = shouldMatchInSeconds ? sourceDuration * sourceCurrentTimeForMatch : 0f;
+                        var targetDesiredTimeSeconds = sourceCurrentTimeSeconds + SyncEventOffset;
+                        SyncEventOffset = 0f;
+
+                        // Transiently initialize the target to read its duration and sync track
+                        TargetStateNode.Initialize(ctx, default);
+                        var targetDuration = TargetStateNode.Duration;
+                        var targetDesiredTime = targetDuration > 0f ? MathUtils.Saturate(targetDesiredTimeSeconds / targetDuration) : 0f;
+                        targetStartEventSyncTime = TargetStateNode.SyncTrack.GetTime(targetDesiredTime);
+                        TargetStateNode.Shutdown(ctx);
+                    }
+                    else // Match using sync time
+                    {
+                        var eventIdx = 0;
+                        var percentageThrough = 0f;
+
+                        if (shouldMatchSourceTime)
+                        {
+                            if (GetOption(TransitionOptionsType.MatchSyncEventIndex))
+                            {
+                                eventIdx = sourceFromSyncTime.EventIdx;
+                            }
+                            else if (GetOption(TransitionOptionsType.MatchSyncEventID))
+                            {
+                                // Get the sync event ID to match; the value node is only alive for the read
+                                StringToken eventIDToMatch;
+                                if (TargetSyncIDNode != null)
+                                {
+                                    TargetSyncIDNode.Initialize(ctx);
+                                    eventIDToMatch = TargetSyncIDNode.GetValue(ctx);
+                                    TargetSyncIDNode.Shutdown(ctx);
+                                }
+                                else
+                                {
+                                    eventIDToMatch = sourceSyncTrack.GetEventID(sourceFromSyncTime.EventIdx);
+                                }
+
+                                if (eventIDToMatch.IsValid)
+                                {
+                                    // Transiently initialize the target to read its sync track
+                                    TargetStateNode.Initialize(ctx, targetStartEventSyncTime);
+                                    var targetSyncTrack = TargetStateNode.SyncTrack;
+                                    eventIdx = GetOption(TransitionOptionsType.PreferClosestSyncEventID)
+                                        ? targetSyncTrack.GetClosestEventIndexForID(sourceFromSyncTime, eventIDToMatch)
+                                        : targetSyncTrack.GetEventIndexForID(eventIDToMatch);
+                                    TargetStateNode.Shutdown(ctx);
+                                }
+                            }
+
+                            if (GetOption(TransitionOptionsType.MatchSyncEventPercentage))
+                            {
+                                percentageThrough = sourceFromSyncTime.PercentageThrough.Value;
+                            }
+                        }
+
+                        // Apply the sync event offset
+                        var newIdxAndPercentage = eventIdx + percentageThrough + SyncEventOffset;
+                        eventIdx = (int)MathF.Floor(newIdxAndPercentage);
+                        percentageThrough = Math.Abs(newIdxAndPercentage - eventIdx);
+                        targetStartEventSyncTime = new SyncTrackTime(eventIdx, percentageThrough);
+                    }
+
+                    // Transition out, then initialize the target at the computed sync time and update
+                    // it with a zero time-step: we dont want to advance the target on this update but
+                    // we do want the target pose to be created
+                    StartTransitionOutForSource();
+                    TargetStateNode.Initialize(ctx, targetStartEventSyncTime);
+                    TargetStateNode.StartTransitionIn(ctx);
+
+                    var oldDeltaTime = ctx.DeltaTime;
+                    ctx.DeltaTime = 0f;
+                    targetNodeResult = TargetStateNode.Update(ctx);
+                    ctx.DeltaTime = oldDeltaTime;
+                }
+                else // Regular start at the beginning of the target
+                {
+                    StartTransitionOutForSource();
+                    TargetStateNode.Initialize(ctx, default);
+                    TargetStateNode.StartTransitionIn(ctx);
+                    targetNodeResult = TargetStateNode.Update(ctx);
+                }
+            }
+
+            // Calculate the blend weight and blend the first frame
+            //-------------------------------------------------------------------------
+
+            CalculateBlendWeight();
+
+            EndTargetLayerContext(ctx, sourceLayerContext);
+
+            GraphPoseNodeResult result;
+
+            if (SourceNode == null)
+            {
+                // Instant transition - target only
+                result = targetNodeResult;
+                PreviousTime = 0f;
+                CurrentTime = 0f;
+                BlendedDuration = TargetStateNode.Duration;
+                blendedSyncTrack = TargetStateNode.SyncTrack;
+            }
+            else
+            {
+                result = base.Update(ctx);
+                BlendResultPoses(ctx, sourceNodeResult.Pose, targetNodeResult.Pose, result.Pose);
+                result.NoPose = (!SourceHasPose || sourceNodeResult.NoPose) && (!TargetStateNode.IsValid || targetNodeResult.NoPose);
+                result.RootMotionDelta = Blender.BlendRootMotion(sourceNodeResult.RootMotionDelta, targetNodeResult.RootMotionDelta, BlendWeight, RootMotionBlend);
+                result.SampledEventRange = ctx.SampledEvents.BlendEventRanges(sourceNodeResult.SampledEventRange, targetNodeResult.SampledEventRange, BlendWeight);
+
+                if (targetUpdateRange != null && sourceSyncTrackForBlend != null)
+                {
+                    UpdateBlendedSyncTrack(sourceSyncTrackForBlend, targetUpdateRange.Value);
+                }
+                else
+                {
+                    PreviousTime = 0f;
+                    CurrentTime = 0f;
+                    BlendedDuration = MathUtils.Lerp(SourceNode.Duration, TargetStateNode.Duration, BlendWeight);
+                    blendedSyncTrack = TargetStateNode.SyncTrack;
+                }
+            }
+
+            // Expose the target duration so any "state completed" conditions trigger correctly
+            Duration = TargetStateNode.Duration;
+
+            return result;
+        }
+
+        public bool IsComplete(GraphContext ctx)
+        {
+            if (TransitionDuration <= 0f)
+            {
+                return true;
+            }
+
+            return TransitionProgress + (ctx.DeltaTime / TransitionDuration) >= 1f;
+        }
+
+        public override GraphPoseNodeResult Update(GraphContext ctx, SyncTrackTimeRange? updateRange = null)
+        {
+            var result = base.Update(ctx);
+
+            if (TransitionDuration <= 0f)
+            {
+                // Instant transition - just return target
+                result = TargetStateNode.Update(ctx, updateRange);
+                Duration = TargetStateNode.Duration;
+                PreviousTime = TargetStateNode.PreviousTime;
+                CurrentTime = TargetStateNode.CurrentTime;
+                return result;
+            }
+
+            // Calculate update range and whether to sync or not
+            //-------------------------------------------------------------------------
+
+            SyncTrackTimeRange? syncedRange = null;
+
+            // A supplied range means the parent state machine is being driven via a sync update
+            if (updateRange != null)
+            {
+                syncedRange = updateRange;
+            }
+            else if (!IsSourceACachedPoseOrOffState && IsSynchronized && blendedSyncTrack != null)
+            {
+                var percentageTimeDelta = BlendedDuration > 0f ? ctx.DeltaTime / BlendedDuration : 0f;
+                var toTime = CurrentTime + percentageTimeDelta;
+                syncedRange = new SyncTrackTimeRange(blendedSyncTrack.GetTime(CurrentTime), blendedSyncTrack.GetTime(toTime));
+            }
+
+            // Update transition progress
+            //-------------------------------------------------------------------------
+
+            // Check if source transition is complete
+            if (IsSourceTransition && GetSourceTransitionNode().IsComplete(ctx))
+            {
+                EndSourceTransition(ctx);
+            }
+
+            // With clamping in a synced update the progress advances by the covered sync distance
+            if (syncedRange != null && GetOption(TransitionOptionsType.ClampDuration) && blendedSyncTrack != null)
+            {
+                var eventDistance = blendedSyncTrack.CalculatePercentageCovered(syncedRange.Value);
+                TransitionProgress += eventDistance / TransitionDuration;
+            }
+            else
+            {
+                TransitionProgress += ctx.DeltaTime / TransitionDuration;
+            }
+
+            TransitionProgress = MathUtils.Saturate(TransitionProgress);
+
+            CalculateBlendWeight();
+
+            // Update the source state
+            //-------------------------------------------------------------------------
+
+            GraphPoseNodeResult sourceNodeResult;
+            if (IsSourceACachedPose)
+            {
+                Debug.Assert(ctx.IsValidCachedPose(cachedPoseBufferID));
+                sourceNodeResult = new GraphPoseNodeResult
+                {
+                    Pose = ctx.GetCachedPoseBuffer(cachedPoseBufferID),
+                    RootMotionDelta = Transform.Identity,
+                    SampledEventRange = new(ctx.SampledEvents.Count, ctx.SampledEvents.Count),
+                };
+            }
+            else if (IsSourceAnOffState)
+            {
+                sourceNodeResult = new GraphPoseNodeResult
+                {
+                    Pose = null!,
+                    RootMotionDelta = Transform.Identity,
+                    SampledEventRange = new(ctx.SampledEvents.Count, ctx.SampledEvents.Count),
+                };
+            }
+            else
+            {
+                Debug.Assert(SourceNode != null);
+
+                var previousBranchState = ctx.BranchState;
+                ctx.BranchState = BranchState.Inactive;
+
+                if (syncedRange != null)
+                {
+                    // The update range is for the target - remove the sync event offset for the source
+                    var offset = (int)SyncEventOffset;
+                    var syncedRangeValue = syncedRange.Value;
+                    var sourceStart = new SyncTrackTime(syncedRangeValue.StartTime.EventIdx - offset, syncedRangeValue.StartTime.PercentageThrough.Value);
+                    var sourceEnd = new SyncTrackTime(syncedRangeValue.EndTime.EventIdx - offset, syncedRangeValue.EndTime.PercentageThrough.Value);
+
+                    // Ensure the end time is clamped to the end of the source node
+                    if (GetOption(TransitionOptionsType.ClampDuration) && TransitionProgress >= 1f)
+                    {
+                        sourceEnd = new SyncTrackTime(sourceStart.EventIdx, 1f);
+                    }
+
+                    sourceNodeResult = SourceNode.Update(ctx, new SyncTrackTimeRange(sourceStart, sourceEnd));
+                }
+                else
+                {
+                    sourceNodeResult = SourceNode.Update(ctx);
+                }
+
+                ctx.BranchState = previousBranchState;
+
+                if (cachedPoseBufferID != -1 && sourceNodeResult.Pose != null)
+                {
+                    sourceNodeResult.Pose.CopyTo(ctx.GetCachedPoseBuffer(cachedPoseBufferID), 0);
+                }
+            }
+
+            // Update the target state
+            //-------------------------------------------------------------------------
+
+            var sourceLayerContext = BeginTargetLayerContext(ctx);
+
+            var targetNodeResult = TargetStateNode.Update(ctx, syncedRange);
+
+            EndTargetLayerContext(ctx, sourceLayerContext);
+
+            // Blend poses and root motion
+            //-------------------------------------------------------------------------
+
+            if (IsSourceAnOffState)
+            {
+                // No source pose to blend: the result is the target's
+                result.Pose = targetNodeResult.Pose;
+                result.RootMotionDelta = targetNodeResult.RootMotionDelta;
+                result.NoPose = targetNodeResult.NoPose;
+            }
+            else
+            {
+                BlendResultPoses(ctx, sourceNodeResult.Pose, targetNodeResult.Pose, result.Pose);
+                result.NoPose = (!SourceHasPose || sourceNodeResult.NoPose) && (!TargetStateNode.IsValid || targetNodeResult.NoPose);
+
+                result.RootMotionDelta = Blender.BlendRootMotion(
+                    sourceNodeResult.RootMotionDelta,
+                    targetNodeResult.RootMotionDelta,
+                    BlendWeight,
+                    RootMotionBlend);
+            }
+
+            result.SampledEventRange = ctx.SampledEvents.BlendEventRanges(sourceNodeResult.SampledEventRange, targetNodeResult.SampledEventRange, BlendWeight);
+
+            // Update internal time and duration
+            //-------------------------------------------------------------------------
+
+            if (syncedRange != null && !IsSourceACachedPoseOrOffState && SourceNode != null)
+            {
+                // Recreate the blended sync track with the new weight
+                UpdateBlendedSyncTrack(SourceNode.SyncTrack, syncedRange.Value);
+            }
+            else
+            {
+                BlendedDuration = MathUtils.Lerp(SourceNode?.Duration ?? 0f, TargetStateNode.Duration, BlendWeight);
+
+                if (BlendedDuration > 0f)
+                {
+                    var deltaPercentage = ctx.DeltaTime / BlendedDuration;
+                    PreviousTime = CurrentTime;
+                    CurrentTime = (CurrentTime + deltaPercentage) % 1f;
+                }
+                else
+                {
+                    PreviousTime = CurrentTime = 1f;
+                }
+            }
+
+            // Expose the target duration so any "state completed" conditions trigger correctly
+            Duration = TargetStateNode.Duration;
+
+            return result;
+        }
+
+        void CalculateBlendWeight()
+        {
+            if (TransitionDuration == 0f)
+            {
+                BlendWeight = 1f;
+            }
+            else
+            {
+                BlendWeight = Easing.Evaluate(BlendWeightEasing, TransitionProgress);
+                BlendWeight = MathUtils.Saturate(BlendWeight);
+            }
+        }
+
+        void EndSourceTransition(GraphContext ctx)
+        {
+            Debug.Assert(IsSourceTransition);
+            var sourceTransition = GetSourceTransitionNode();
+            var sourceTransitionTargetState = sourceTransition.TargetStateNode;
+
+            // Shut down the completed source transition. That releases its cached pose buffer and
+            // clears its source chain. The target state of that transition then becomes the source.
+            sourceTransition.Shutdown(ctx);
+            SourceNode = sourceTransitionTargetState;
+            Type = SourceType.State;
+
+            // We need to explicitly set the transition state of the completed transition's target state as 
+            // the shutdown of the transition will set it none. This will cause the state machine to potentially
+            // transition to that state erroneously!
+            GetSourceStateNode().SetTransitioningState(StateNode.TransitionState.TransitioningOut);
+        }
+    }
+}

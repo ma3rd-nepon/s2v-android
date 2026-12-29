@@ -1,0 +1,30 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:vm="using:S2V.Mobile.ViewModels"
+             mc:Ignorable="d"
+             d:DesignWidth="412"
+             d:DesignHeight="915"
+             x:Class="S2V.Mobile.Views.ShellView"
+             x:DataType="vm:ShellViewModel">
+  <DockPanel>
+    <Border DockPanel.Dock="Top" Padding="12,10">
+      <Grid ColumnDefinitions="Auto,*">
+        <Button Grid.Column="0"
+                Command="{Binding GoBackCommand}"
+                IsVisible="{Binding CanGoBack}"
+                Content="Back"
+                Margin="0,0,10,0" />
+        <TextBlock Grid.Column="1"
+                   Text="{Binding CurrentPage.Title}"
+                   FontSize="20"
+                   FontWeight="SemiBold"
+                   VerticalAlignment="Center"
+                   TextTrimming="CharacterEllipsis" />
+      </Grid>
+    </Border>
+
+    <ContentControl Content="{Binding CurrentPage}" />
+  </DockPanel>
+</UserControl>

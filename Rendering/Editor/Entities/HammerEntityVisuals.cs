@@ -1,0 +1,303 @@
+using System.Linq;
+using System.Runtime.CompilerServices;
+using Microsoft.Extensions.Logging;
+using ValveResourceFormat.IO;
+using ValveResourceFormat.IO.Fgd;
+using ValveResourceFormat.Renderer.Editor.Collision;
+using ValveResourceFormat.Renderer.Editor.Helpers;
+using ValveResourceFormat.Renderer.Editor.ToolRender;
+using ValveResourceFormat.Renderer.Entities;
+using ValveResourceFormat.ResourceTypes;
+using ValveResourceFormat.Serialization.KeyValues;
+
+namespace ValveResourceFormat.Renderer.Editor.Entities;
+
+/// <summary>
+/// Draws entities as Hammer shows them, using the helpers their classes declare for the editor of the game.
+/// These are the model, icon or box an entity is placed as, the lines its class draws to the entities it names,
+/// and a line along each entity I/O connection. The game shows none of them. It holds the helpers of every
+/// entity of a view, whether of a compiled map or a source map, so the shapes of a selected entity are drawn by
+/// the same helpers either way.
+/// </summary>
+public sealed class HammerEntityVisuals : IEntityToolVisuals
+{
+    /// <summary>
+    /// Visibility layer of what the editor draws for entities that the game does not show, such as the boxes, icons
+    /// and models they stand in as. Hiding it is the option to show only what the game shows.
+    /// </summary>
+    public static readonly WorldLayer MarkerLayer = new("Entities/Editor only") { IsToolsOnly = true };
+
+    /// <summary>Visibility layer of the lines along entity I/O connections.</summary>
+    public static readonly WorldLayer ConnectionsLayer = new("Entities/Connections") { IsToolsOnly = true };
+
+    /// <summary>
+    /// Visibility layer of the helpers drawn only while the editor shows helpers, such as lines to the entities an
+    /// entity names, spheres of its radii and the edges of its volumes. Hiding it is the option to show no helpers.
+    /// It also hides those helpers of a selected entity.
+    /// </summary>
+    public static readonly WorldLayer HelpersLayer = new("Entities/Helpers (editor only)") { IsToolsOnly = true };
+
+    private static readonly Color32 ConnectionStartColor = new(0, 255, 0);
+    private static readonly Color32 ConnectionEndColor = new(255, 0, 0);
+
+    private readonly Lazy<EntityClassTable> classes;
+    private readonly ConditionalWeakTable<BaseEntity, EntityHelperOwner> gameEntities = [];
+
+    /// <summary>Gets the entity classes the entities are drawn by, loaded when they are first needed.</summary>
+    public EntityClassTable Classes => classes.Value;
+
+    /// <summary>Initializes the visuals for the entities of a game.</summary>
+    /// <param name="fileLoader">The file loader of the view, which finds its game.</param>
+    /// <param name="logger">The logger that reports which classes are used.</param>
+    public HammerEntityVisuals(IFileLoader fileLoader, ILogger logger)
+    {
+        ArgumentNullException.ThrowIfNull(fileLoader);
+        ArgumentNullException.ThrowIfNull(logger);
+
+        classes = new Lazy<EntityClassTable>(() => EntityClassCatalog.Get(fileLoader, logger));
+    }
+
+    /// <summary>Finds the entity a node is drawn for, with the helpers of its class.</summary>
+    /// <param name="node">A node of the view.</param>
+    /// <returns>The entity, or <see langword="null"/> when the node is not drawn for one.</returns>
+    public IHelperOwner? FindEntity(SceneNode node)
+    {
+        ArgumentNullException.ThrowIfNull(node);
+
+        return node.EntityInstance is { Data: not null } entity ? GetEntity(entity) : null;
+    }
+
+    // Every entity of the game has one set of helpers, made the first time anything asks for them
+    internal EntityHelperOwner GetEntity(BaseEntity entity) => gameEntities.GetOrAdd(entity, CreateEntity);
+
+    private EntityHelperOwner CreateEntity(BaseEntity entity)
+    {
+        var owner = new EntityHelperOwner(entity, entity.SpawnData ?? entity.Data!, this);
+
+        owner.CreateHelpers();
+        return owner;
+    }
+
+    /// <inheritdoc/>
+    public IEnumerable<string> GetResourcesToPreload(string classname)
+    {
+        if (Classes.FindClass(classname) is not { } entityClass)
+        {
+            yield break;
+        }
+
+        foreach (var declaration in entityClass.Helpers)
+        {
+            if (declaration.Name.Equals("iconsprite", StringComparison.OrdinalIgnoreCase))
+            {
+                if (IconHelper.GetDeclaredMaterialName(declaration) is { } material)
+                {
+                    yield return material;
+                }
+            }
+            else if (declaration.Name is "editormodel" or "model" or "studio" or "studioprop" && ModelHelper.GetDeclaredModelName(declaration) is { } model)
+            {
+                yield return ModelHelper.GetModelName(model);
+            }
+        }
+    }
+
+    /// <inheritdoc/>
+    public SceneNode? CreateStandIn(BaseEntity entity, ObjectTypeFlags flags)
+    {
+        if (entity.Data == null)
+        {
+            return null;
+        }
+
+        // The game draws the entity itself, so only the helpers of its class that stand in for it are drawn
+        var placed = new List<SceneNode>();
+        var owner = GetEntity(entity);
+
+        owner.PlacedNodes = placed;
+
+        foreach (var helper in owner.Helpers)
+        {
+            if (helper.IsStandIn)
+            {
+                helper.AddToScene();
+            }
+        }
+
+        owner.PlacedNodes = null;
+
+        foreach (var node in placed)
+        {
+            node.Flags |= flags;
+        }
+
+        // The first node that is not a tool shape becomes the stand-in of the entity, which also owns the others.
+        // Tool shapes never take its place.
+        owner.StandIn = placed.Find(static node => node is not ToolSceneNode);
+
+        foreach (var node in placed)
+        {
+            if (node != owner.StandIn)
+            {
+                entity.AddNode(node);
+            }
+        }
+
+        return owner.StandIn;
+    }
+
+    /// <inheritdoc/>
+    public IEnumerable<SceneNode> CreateCollisionVisuals(Scene scene, PhysAggregateData physics, string name, BaseEntity? entity)
+    {
+        // The class of an entity draws its volume with one material, the one Hammer applies to the faces of a new volume
+        var autoApplyMaterial = entity == null ? null : Classes.FindClass(entity.Classname)?.AutoApplyMaterial;
+
+        // An entity whose model draws nothing is a volume, built from a tools material the compiled map no longer names
+        var isVolume = entity is BaseModelEntity { ModelNode: null };
+        var fallbackMaterial = isVolume ? ToolsMaterials.Trigger : null;
+
+        // A class that applies no material of its own can be built from any, so its volumes are told apart by class
+        var showsClass = isVolume && autoApplyMaterial == null;
+
+        // A group built from a tools material is all the compiled map keeps of the faces Hammer drew with it
+        var drawsMeshes = entity is BaseModelEntity { ModelNode: not null };
+
+        var nodes = PhysSceneNode.Create(scene, physics, name, group =>
+        {
+            if (autoApplyMaterial != null)
+            {
+                return autoApplyMaterial;
+            }
+
+            return ToolsMaterials.GetForModelCollision(physics.CollisionAttributes[group], drawsMeshes) ?? fallbackMaterial;
+        });
+
+        if (entity == null)
+        {
+            return nodes;
+        }
+
+        // Every class shares the trigger material, so volumes built from it, or from any material their class does
+        // not apply, show their class instead
+        foreach (var node in nodes)
+        {
+            if (node.ToolsMaterial == null)
+            {
+                continue;
+            }
+
+            if (showsClass || node.ToolsMaterial.Material.Name.Equals(ToolsMaterials.Trigger, StringComparison.OrdinalIgnoreCase))
+            {
+                node.SetToolLabel(ToolsMaterials.GetTriggerLabel(entity.Classname));
+            }
+        }
+
+        return nodes;
+    }
+
+    /// <inheritdoc/>
+    public void AddEntityRelations(Scene scene, IReadOnlyList<BaseEntity> entities)
+    {
+        foreach (var entity in entities)
+        {
+            AddConnectionLines(scene, entity);
+            AddToolShapes(entity);
+        }
+    }
+
+    // Adds the shapes the editor draws for the entity whether or not it is selected, such as lines to the
+    // entities its keyvalues name. The game draws none of them.
+    private void AddToolShapes(BaseEntity entity)
+    {
+        if (entity.Data == null)
+        {
+            return;
+        }
+
+        var helpers = GetEntity(entity).Helpers;
+
+        foreach (var helper in helpers)
+        {
+            if (helper.IsToolShape)
+            {
+                helper.AddToScene();
+            }
+        }
+
+        // Every helper links, as the ones of a source map do, once its shapes are in the scene
+        foreach (var helper in helpers)
+        {
+            helper.Link();
+        }
+    }
+
+    // A 3D sky shares names with the map it is placed in, so targets are limited to the same world group.
+    // The entity is the caller of connections aimed at !self.
+    private void AddConnectionLines(Scene scene, BaseEntity entity)
+    {
+        if (entity.Data?.Connections is { } connections)
+        {
+            AddConnectionLines(GetEntity(entity), connections, connection => entity.EntitySystem
+                .FindTargets(EntitySystem.ConnectionTarget(connection, entity.NameFixup), caller: entity)
+                .Where(target => target.Scene.WorldGroup == scene.WorldGroup && (target.SpawnData ?? target.Data) != null)
+                .Select(GetEntity));
+        }
+    }
+
+    /// <summary>Draws a line from an entity to every entity its entity I/O connections reach, once for each.</summary>
+    /// <param name="entity">The entity the connections start at, which owns the lines.</param>
+    /// <param name="connections">The connections.</param>
+    /// <param name="findTargets">Finds the entities a connection reaches.</param>
+    internal static void AddConnectionLines(IHelperOwner entity, IReadOnlyList<EntityLump.Connection> connections, Func<EntityLump.Connection, IEnumerable<IHelperOwner>> findTargets)
+    {
+        var start = entity.Transform.Translation;
+        var alreadySeen = new HashSet<IHelperOwner>(connections.Count);
+
+        foreach (var connection in connections)
+        {
+            var matched = false;
+
+            foreach (var target in findTargets(connection))
+            {
+                matched = true;
+
+                if (!alreadySeen.Add(target))
+                {
+                    continue;
+                }
+
+                string? name = null;
+#if DEBUG
+                name = $"Line from {entity.KeyValues.GetStringProperty("hammeruniqueid")} to {target.KeyValues.GetStringProperty("hammeruniqueid")}";
+#endif
+
+                // Owned by the entity the line starts at, so it leaves the scene with it
+                entity.AddNode(CreateConnectionLine(entity.Scene, start, target.Transform.Translation, name));
+            }
+
+            if (!matched)
+            {
+                entity.Scene.RendererContext.Logger.LogDebug("Skipping entity i/o output {TargetName}: no entity matches it", connection.TargetName);
+            }
+        }
+    }
+
+    /// <summary>Creates the line along an entity I/O connection, green at the caller and red at the target.</summary>
+    internal static ToolSceneNode CreateConnectionLine(Scene scene, Vector3 start, Vector3 end, string? name = null)
+    {
+        var node = new ToolSceneNode(scene)
+        {
+            Name = name,
+            Layers = [ConnectionsLayer],
+        };
+
+        node.Draw(context =>
+        {
+            context.PushRenderMode(ToolRenderMode.Wireframe);
+            context.DrawLine(start, end, ConnectionStartColor, ConnectionEndColor);
+            context.PopRenderMode();
+        });
+
+        return node;
+    }
+}

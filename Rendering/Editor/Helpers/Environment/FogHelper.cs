@@ -1,0 +1,26 @@
+using ValveResourceFormat.IO.Fgd;
+using ValveResourceFormat.Renderer.SceneEnvironment;
+
+namespace ValveResourceFormat.Renderer.Editor.Helpers;
+
+/// <summary>
+/// The fog of an <c>env_fog_controller</c>: a color faded in from a start to an end distance, up to a
+/// maximum density. The map has this fog while the entity is the <c>fog</c> global.
+/// </summary>
+internal sealed class FogHelper(IHelperOwner owner, HelperDeclaration declaration) : EntityHelper(owner, declaration), ILinearFogSource
+{
+    /// <inheritdoc/>
+    public LinearFog GetFog()
+    {
+        var isEnabled = GetIntegerKey("fogenable") != 0;
+        var color = GetColorKey("fogcolor", Color32.Black).ToLinearColor().AsVector3();
+
+        // A fog that is off covers nothing, though it keeps its color
+        return new LinearFog(
+            color * GetFloatKey("hdrcolorscale"),
+            GetFloatKey("fogstart"),
+            GetFloatKey("fogend"),
+            isEnabled ? MathUtils.Saturate(GetFloatKey("fogmaxdensity")) : 0f,
+            GetFloatKey("fogexponent"));
+    }
+}

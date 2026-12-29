@@ -1,0 +1,372 @@
+using System.IO;
+using System.Linq;
+using SharpGLTF.Schema2;
+using SkiaSharp;
+using ValveKeyValue;
+using ValveResourceFormat.ResourceTypes;
+using ValveResourceFormat.Serialization.KeyValues;
+using static ValveResourceFormat.ResourceTypes.RubikonPhysics.Shapes.Hull;
+using static ValveResourceFormat.ResourceTypes.RubikonPhysics.Shapes.Mesh;
+using Mesh = SharpGLTF.Schema2.Mesh;
+using VMaterial = ValveResourceFormat.ResourceTypes.Material;
+
+namespace ValveResourceFormat.IO;
+
+/// <summary>
+/// Physics mesh export functionality for the GLTF model exporter.
+/// Converts Source engine physics data (hulls, meshes, spheres, capsules) into GLTF geometry
+/// with proper UV coordinates, materials, and textures for each unique surface property.
+/// </summary>
+public partial class GltfModelExporter
+{
+    private const int PhysicsShapeSegments = 16;
+    private const int PhysicsShapeHemisphereRings = 8;
+
+    private void LoadPhysicsMeshes(ModelRoot exportedModel, Scene scene, PhysAggregateData phys, Matrix4x4 transform, string? classname = null, bool drawsMeshes = false)
+    {
+        var bindPose = phys.BindPose;
+        var collisionAttributes = phys.CollisionAttributes;
+        var physicsSurfaceNames = phys.GetSurfacePropertyNames(FileLoader.GetSurfacePropertyNames());
+
+        // Group shapes by collision attributes and surface properties
+        for (var collisionAttrIndex = 0; collisionAttrIndex < collisionAttributes.Count; collisionAttrIndex++)
+        {
+            for (var surfacePropIndex = 0; surfacePropIndex < physicsSurfaceNames.Length; surfacePropIndex++)
+            {
+                var combinedVerts = new List<Vector3>();
+                var combinedNormals = new List<Vector3>();
+                var combinedUvs = new List<Vector2>();
+                var combinedIndices = new List<int>();
+
+                for (var p = 0; p < phys.Parts.Length; p++)
+                {
+                    var shape = phys.Parts[p].Shape;
+                    var pose = bindPose.Length == 0 ? Matrix4x4.Identity : bindPose[p];
+
+                    foreach (var sphere in shape.GetAllSpheres().Where(s => s.CollisionAttributeIndex == collisionAttrIndex && s.SurfacePropertyIndex == surfacePropIndex))
+                    {
+                        var center = Vector3.Transform(sphere.Shape.Center, pose);
+                        var (positions, faces) = PhysicsShapeTessellation.Sphere(center, sphere.Shape.Radius, PhysicsShapeSegments, PhysicsShapeHemisphereRings);
+                        AddPolygons(faces, positions, combinedVerts, combinedNormals, combinedUvs, combinedIndices);
+                    }
+
+                    foreach (var capsule in shape.GetAllCapsules().Where(c => c.CollisionAttributeIndex == collisionAttrIndex && c.SurfacePropertyIndex == surfacePropIndex))
+                    {
+                        var center = capsule.Shape.Center;
+                        var start = Vector3.Transform(center[0], pose);
+                        var end = Vector3.Transform(center[1], pose);
+                        var (positions, faces) = PhysicsShapeTessellation.Capsule(start, end, capsule.Shape.Radius, PhysicsShapeSegments, PhysicsShapeHemisphereRings);
+                        AddPolygons(faces, positions, combinedVerts, combinedNormals, combinedUvs, combinedIndices);
+                    }
+
+                    foreach (var hull in shape.GetAllHulls().Where(h => h.CollisionAttributeIndex == collisionAttrIndex && h.SurfacePropertyIndex == surfacePropIndex))
+                    {
+                        var vertexPositions = hull.Shape.GetVertexPositions();
+                        var transformedPositions = TransformVertices(vertexPositions, pose);
+                        var faces = hull.Shape.GetFaces();
+                        var edges = hull.Shape.GetEdges();
+                        TriangulateHull(faces, edges, transformedPositions, combinedVerts, combinedNormals, combinedUvs, combinedIndices);
+                    }
+
+                    foreach (var mesh in shape.GetAllMeshes().Where(m => m.CollisionAttributeIndex == collisionAttrIndex && m.SurfacePropertyIndex == surfacePropIndex))
+                    {
+                        var triangles = mesh.Shape.GetTriangles();
+                        var vertices = mesh.Shape.GetVertices();
+                        var transformedPositions = TransformVertices(vertices, pose);
+                        AddTriangles(triangles, transformedPositions, combinedVerts, combinedNormals, combinedUvs, combinedIndices);
+                    }
+                }
+
+                // Create single GLTF mesh for all shapes with the same collision/surface properties
+                if (combinedVerts.Count > 0)
+                {
+                    var surfaceProperty = physicsSurfaceNames[surfacePropIndex];
+
+                    string meshName;
+
+                    if (classname != null)
+                    {
+                        meshName = classname;
+                    }
+                    else
+                    {
+                        meshName = GetPhysicsMeshName(collisionAttributes[collisionAttrIndex], surfaceProperty);
+                    }
+
+                    var gltfMesh = CreatePhysicsMesh(exportedModel, meshName, combinedVerts, combinedNormals, combinedUvs, combinedIndices,
+                        collisionAttributes[collisionAttrIndex], physicsSurfaceNames, surfacePropIndex, classname, drawsMeshes);
+                    var node = scene.CreateNode(meshName);
+                    node.Mesh = gltfMesh;
+                    node.WorldMatrix = transform * TransformSourceToGltf;
+
+                    var interactAsArray = new System.Text.Json.Nodes.JsonArray([.. PhysAggregateData.GetInteractAsTags(collisionAttributes[collisionAttrIndex])]);
+
+                    node.Extras = new System.Text.Json.Nodes.JsonObject
+                    {
+                        ["SurfaceProperty"] = surfaceProperty,
+                        ["CollisionGroup"] = collisionAttributes[collisionAttrIndex].GetStringProperty("m_CollisionGroupString"),
+                        ["InteractAs"] = interactAsArray,
+                    };
+                }
+            }
+        }
+    }
+
+    private static Vector3[] TransformVertices(ReadOnlySpan<Vector3> vertices, Matrix4x4 pose)
+    {
+        var transformed = new Vector3[vertices.Length];
+        for (var i = 0; i < vertices.Length; i++)
+        {
+            transformed[i] = Vector3.Transform(vertices[i], pose);
+        }
+        return transformed;
+    }
+
+    private static void TriangulateHull(ReadOnlySpan<Face> faces, ReadOnlySpan<HalfEdge> edges, Vector3[] transformedPositions,
+        List<Vector3> verts, List<Vector3> normals, List<Vector2> uvs, List<int> indices)
+    {
+        foreach (var face in faces)
+        {
+            foreach (var (a, b, c) in GetFaceTriangles(edges, face))
+            {
+                AddTriangleWithNormal(transformedPositions[a], transformedPositions[b], transformedPositions[c], verts, normals, uvs, indices);
+            }
+        }
+    }
+
+    private static void AddTriangles(ReadOnlySpan<Triangle> triangles, Vector3[] transformedPositions,
+        List<Vector3> verts, List<Vector3> normals, List<Vector2> uvs, List<int> indices)
+    {
+        foreach (var tri in triangles)
+        {
+            var a = transformedPositions[tri.X];
+            var b = transformedPositions[tri.Y];
+            var c = transformedPositions[tri.Z];
+
+            AddTriangleWithNormal(a, b, c, verts, normals, uvs, indices);
+        }
+    }
+
+    /// <summary>
+    /// Adds convex polygons, triangulated as fans, to the vertex data.
+    /// </summary>
+    private static void AddPolygons(List<int[]> polygons, Vector3[] positions,
+        List<Vector3> verts, List<Vector3> normals, List<Vector2> uvs, List<int> indices)
+    {
+        foreach (var polygon in polygons)
+        {
+            for (var i = 2; i < polygon.Length; i++)
+            {
+                AddTriangleWithNormal(positions[polygon[0]], positions[polygon[i - 1]], positions[polygon[i]], verts, normals, uvs, indices);
+            }
+        }
+    }
+
+    private static void AddTriangleWithNormal(Vector3 a, Vector3 b, Vector3 c,
+        List<Vector3> verts, List<Vector3> normals, List<Vector2> uvs, List<int> indices)
+    {
+        var normal = ComputeNormal(a, b, c);
+        var baseIndex = verts.Count;
+
+        verts.Add(a);
+        verts.Add(b);
+        verts.Add(c);
+
+        normals.Add(normal);
+        normals.Add(normal);
+        normals.Add(normal);
+
+        var uvA = GeneratePlanarUV(a, normal);
+        var uvB = GeneratePlanarUV(b, normal);
+        var uvC = GeneratePlanarUV(c, normal);
+
+        uvs.Add(uvA);
+        uvs.Add(uvB);
+        uvs.Add(uvC);
+
+        indices.Add(baseIndex);
+        indices.Add(baseIndex + 1);
+        indices.Add(baseIndex + 2);
+    }
+
+    private static string GetPhysicsMeshName(KVObject attributes, string surfacePropertyName)
+    {
+        var tags = PhysAggregateData.GetInteractAsTags(attributes);
+        var group = attributes.GetStringProperty("m_CollisionGroupString");
+
+        var meshName = "physics_group";
+        if (group != null && !group.Equals("default", StringComparison.OrdinalIgnoreCase))
+        {
+            meshName = $"physics_{group}";
+        }
+        if (tags.Length > 0)
+        {
+            meshName = $"physics_{string.Join("_", tags)}";
+        }
+
+        if (!string.IsNullOrEmpty(surfacePropertyName) && !surfacePropertyName.Equals("default", StringComparison.OrdinalIgnoreCase))
+        {
+            return $"{meshName}_{surfacePropertyName}";
+        }
+
+        return meshName;
+    }
+
+    // Degenerate triangles have no direction, but glTF requires every normal to be unit length
+    internal static Vector3 ComputeNormal(Vector3 a, Vector3 b, Vector3 c)
+        => MathUtils.SafeNormalize(MathUtils.TriangleCross(a, b, c), Vector3.UnitZ, 1e-12f);
+
+    private static Vector2 GeneratePlanarUV(Vector3 position, Vector3 normal)
+    {
+        var absNormal = Vector3.Abs(normal);
+        const float uvScale = 0.02f; // Scale factor for reasonable texture tiling
+
+        if (absNormal.Y > absNormal.X && absNormal.Y > absNormal.Z)
+        {
+            // Project onto XZ plane (for horizontal surfaces like floors/ceilings)
+            return new Vector2(position.X * uvScale, position.Z * uvScale);
+        }
+        else if (absNormal.X > absNormal.Z)
+        {
+            // Project onto YZ plane (for vertical surfaces facing X direction)
+            // Use negative Y to ensure texture is right-side up on vertical walls
+            return new Vector2(position.Z * uvScale, -position.Y * uvScale);
+        }
+        else
+        {
+            // Project onto XY plane (for vertical surfaces facing Z direction)
+            // Use negative Y to ensure texture is right-side up on vertical walls
+            return new Vector2(position.X * uvScale, -position.Y * uvScale);
+        }
+    }
+
+    /// <summary>
+    /// Uses tool textures for collision attributes when available, otherwise falls back to surface property textures.
+    /// </summary>
+    private Mesh CreatePhysicsMesh(ModelRoot exportedModel, string meshName, List<Vector3> vertices, List<Vector3> normals, List<Vector2> uvs, List<int> indices,
+        KVObject collisionAttributes, string[] physicsSurfaceNames, int surfacePropertyIndex, string? classname, bool drawsMeshes)
+    {
+        var mesh = exportedModel.CreateMesh(meshName);
+        var primitive = mesh.CreatePrimitive();
+
+        var positionAccessor = CreateAccessor(exportedModel, vertices.ToArray());
+        var normalAccessor = CreateAccessor(exportedModel, normals.ToArray());
+        var uvAccessor = CreateAccessor(exportedModel, uvs.ToArray());
+
+        primitive.SetVertexAccessor("POSITION", positionAccessor);
+        primitive.SetVertexAccessor("NORMAL", normalAccessor);
+        primitive.SetVertexAccessor("TEXCOORD_0", uvAccessor);
+
+        SetIndices(primitive, PrimitiveType.TRIANGLES, [.. indices]);
+
+        if (ExportMaterials)
+        {
+            var material = exportedModel.CreateMaterial($"{meshName}_material");
+
+            // An entity whose model draws nothing is a volume, built from the material its class applies
+            var volumeClassname = drawsMeshes ? null : classname;
+            var toolMaterialPath = volumeClassname != null
+                ? ToolsMaterials.GetForEntity(volumeClassname, FileLoader)
+                : ToolsMaterials.GetForModelCollision(collisionAttributes, drawsMeshes);
+
+            var usedToolMaterial = false;
+
+            // A generated texture is labelled with the class of a volume that uses the trigger material, because every
+            // class shares that material. Otherwise it is labelled with the tools material, or with the collision layers
+            // when no tools material compiles to them.
+            ToolsMaterials.TextureLabel? label;
+
+            if (volumeClassname != null && ToolsMaterials.Trigger.Equals(toolMaterialPath, StringComparison.OrdinalIgnoreCase))
+            {
+                label = ToolsMaterials.GetTriggerLabel(volumeClassname);
+            }
+            else if (toolMaterialPath != null)
+            {
+                label = ToolsMaterials.GetToolsLabel(toolMaterialPath);
+            }
+            else
+            {
+                label = ToolsMaterials.GetCollisionLabel(collisionAttributes);
+            }
+
+            if (label is { } textureLabel)
+            {
+                material.InitializePBRMetallicRoughness();
+                SetMetallicRoughness(material, Vector4.One, metallicFactor: 0.0f);
+                material.Alpha = AlphaMode.OPAQUE;
+
+                if (!ExportedTextures.TryGetValue(textureLabel.Key, out var texture))
+                {
+                    using var bitmap = MapAutoPhysTextureGenerator.GenerateTexture(textureLabel);
+                    texture = AddGeneratedTexture(exportedModel, textureLabel.Key, bitmap);
+                }
+
+                material.FindChannel("BaseColor")?.SetTexture(0, texture);
+                usedToolMaterial = true;
+            }
+            else if (toolMaterialPath != null && FileLoader.LoadFileCompiled(toolMaterialPath)?.DataBlock is VMaterial toolMaterial)
+            {
+                // Physics meshes have no tangents or detail worth shading, so only the base color is bound
+                GenerateGLTFMaterialFromRenderMaterial(material, toolMaterial, exportedModel, Vector4.One, baseColorOnly: true);
+                usedToolMaterial = true;
+            }
+
+            if (!usedToolMaterial)
+            {
+                material.InitializePBRMetallicRoughness();
+                SetMetallicRoughness(material, new Vector4(0.5f, 0.5f, 1.0f, 1.0f), metallicFactor: 0.0f);
+                material.Alpha = AlphaMode.OPAQUE;
+
+                SharpGLTF.Schema2.Texture? texture = null;
+
+                if (toolMaterialPath != null)
+                {
+                    var toolMaterialName = Path.GetFileNameWithoutExtension(toolMaterialPath);
+                    var textureName = $"tool_{toolMaterialName}";
+
+                    if (!ExportedTextures.TryGetValue(textureName, out texture))
+                    {
+                        using var bitmap = MapAutoPhysTextureGenerator.GenerateTexture(toolMaterialName);
+                        texture = AddGeneratedTexture(exportedModel, textureName, bitmap);
+                    }
+                }
+                else
+                {
+                    var surfaceProperty = physicsSurfaceNames[surfacePropertyIndex];
+                    if (!string.IsNullOrEmpty(surfaceProperty))
+                    {
+                        var textureName = $"physics_{surfaceProperty}";
+
+                        if (!ExportedTextures.TryGetValue(textureName, out texture))
+                        {
+                            using var bitmap = MapAutoPhysTextureGenerator.GenerateTexture(surfaceProperty);
+                            texture = AddGeneratedTexture(exportedModel, textureName, bitmap);
+                        }
+                    }
+                }
+
+                if (texture != null)
+                {
+                    material.FindChannel("BaseColor")?.SetTexture(0, texture);
+                }
+            }
+
+            primitive.Material = material;
+        }
+
+        return mesh;
+    }
+
+    private SharpGLTF.Schema2.Texture AddGeneratedTexture(ModelRoot exportedModel, string textureName, SKBitmap bitmap)
+    {
+        var image = CreateNewGLTFImage(exportedModel, textureName);
+        var texture = exportedModel.UseTexture(image, TextureSampler);
+        texture.Name = image.Name;
+        ExportedTextures[textureName] = texture;
+
+        var pngBytes = TextureExtract.ToPngImage(bitmap);
+        TextureExportingTasks.Add(LinkAndSaveImage(image, pngBytes));
+
+        return texture;
+    }
+}

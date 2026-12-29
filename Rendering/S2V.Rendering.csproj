@@ -1,0 +1,37 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>Renderer</AssemblyName>
+    <RootNamespace>Renderer</RootNamespace>
+    <Description>OpenGL-based rendering engine for Source 2 game assets.</Description>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Resources\**" />
+    <EmbeddedResource Include="Shaders\**" Condition="'$(Configuration)' != 'Debug'" />
+    <AssemblyMetadata Include="ShaderSourceDirectory" Value="$(MSBuildProjectDirectory)\Shaders" Condition="'$(Configuration)' == 'Debug'" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="NLayer" Version="3.0.1" />
+    <PackageReference Include="OpenTK.Graphics" Version="4.9.4" />
+    <PackageReference Include="System.Numerics.Tensors" Version="$(BundledNETCoreAppPackageVersion)" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Core\S2V.Core.csproj" />
+    <ProjectReference Include="..\Build\SourceGenerators\SourceGenerators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" PrivateAssets="all" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="ValveKeyValue" />
+    <Using Include="ValveResourceFormat.ResourceTypes.ModelAnimation.FrameBone" Alias="Transform" />
+    <Using Include="ValveResourceFormat.Utils" />
+    <Using Include="ValveResourceFormat.CompiledShader" />
+    <Using Include="ValveResourceFormat.Renderer.Utils" />
+    <Using Include="ValveResourceFormat.Renderer.Shaders" />
+    <Using Include="ValveResourceFormat.Renderer.Materials" />
+    <Using Include="ValveResourceFormat.Renderer.Buffers" />
+  </ItemGroup>
+</Project>

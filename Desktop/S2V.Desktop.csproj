@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <Description>Desktop entry-point placeholder for the mobile migration.</Description>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Core\S2V.Core.csproj" />
+    <ProjectReference Include="..\Platform\Desktop\S2V.Platform.Desktop.csproj" />
+  </ItemGroup>
+</Project>
