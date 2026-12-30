@@ -1,5 +1,68 @@
 # Changelog
 
+## [Unreleased] — 2026-12-30
+
+### Добавлено
+- **Мобильный сервис экспорта (`Core/Services/Export/MobileExportService.cs`, `PackageExporter.ExecuteMobileAsync`):**
+  - экспорт без платформенных диалогов: выбор папки назначения и форматов выполняет мобильный UI;
+  - прогресс передаётся через `IProgress<T>`, отмена — через `CancellationToken`;
+  - headless-адаптер прогресса `MobileExportProgressDialog`;
+  - расчёт вариантов формата для `Export as is` и `Decompile & export` по типам файлов;
+  - для типов без выбора формата возвращается фиксированный текст формата;
+  - добавлена поддержка пропуска типа файла (`Do not export`) через `null`-формат.
+- **Экран экспорта (`ExportView`, `ExportViewModel`):**
+  - отдельный экран с навигацией из Package Browser;
+  - кнопка `Cancel export` — отменяет текущий экспорт и возвращает на предыдущий экран, работает и по системной кнопке «Назад»;
+  - виджет хранилища устройства в стиле браузера VPK: путь, папки, файлы, переход по папкам; на Android стартует с `/storage/emulated/0/`;
+  - зона настроек экспорта:
+    - для одиночного файла в одной строке показываются имя файла, его размер и выбор формата или текст фиксированного формата;
+    - для папки выводится отдельная строка на каждый тип файлов с количеством файлов и типом;
+    - выпадающий список формата для файлов с несколькими вариантами;
+    - простой текст формата для файлов без выбора формата (в том числе `.*_c` при `Export as is`);
+    - пункт `Do not export` в выпадающем списке форматов; файлы выбранного типа не экспортируются, а при выборе `Do not export` для всех доступных форматов кнопка экспорта отключается;
+  - прогресс-бар, текст прогресса, статус завершения/ошибки и кнопка запуска экспорта.
+- **Контекстное меню долгого нажатия в дереве и рабочей области VPK:**
+  - долгое нажатие (~500 мс с допуском на смещение 24 px);
+  - после долгого нажатия обычный tap подавляется; короткое нажатие на папку по-прежнему открывает её, файл пока не открывается;
+  - меню открывается в точке нажатия с ограничением по границам экрана (позиционирование через `TranslateTransform`);
+  - пункты: `Export as is`, `Decompile & export`, `Copy name`, `Copy URL`, `Search in folder` (только для папок);
+  - в заголовке меню выводится имя элемента и его тип: `name • File` / `name • Folder`;
+  - `Export as is` / `Decompile & export` открывают экран экспорта для выбранного файла или папки;
+  - `Copy name` / `Copy URL` копируют имя и `vpk:`-ссылку в буфер обмена;
+  - `Search in folder` включает поиск с ограничением выбранной папкой.
+- **Доступ к файловой системе Android:**
+  - добавлен запрос доступа к хранилищу при открытии экрана экспорта и перед экспортом (`EnsureStorageAccessAsync`);
+  - для Android 11+ открывается системный экран «Доступ ко всем файлам» (`MANAGE_EXTERNAL_STORAGE`);
+  - для Android 10 и ниже запрашиваются runtime-разрешения на чтение/запись;
+  - разрешения добавлены в `AndroidManifest.xml`, `WRITE_EXTERNAL_STORAGE` расширен до Android 10 (`maxSdkVersion=29`).
+- **Splash-экран Android (`SplashActivity`):**
+  - логотип приложения по центру;
+  - строка с текущей версией приложения в правом нижнем углу;
+  - стиль `S2VTheme.Splash` и запуск `MainActivity` после splash-экрана.
+- Версия приложения изменена с `0.1.0` на `0.2.0`.
+
+### Изменено
+- **Боковая панель Package Browser:**
+  - после раздела `VPK` добавлены раскрывающийся раздел `Explorer`, кнопки `Settings` и `About` (без логики);
+  - добавлен раскрывающийся раздел `Tree View`, в который перенесено дерево папок и файлов открытого VPK;
+  - дерево сохраняет синхронизацию с рабочей областью и скрывается/показывается через `Tree View`.
+- **PackageViewModel:**
+  - добавлено состояние разделов `Explorer` и `Tree View`;
+  - добавлено состояние и команды контекстного меню, копирование имени/URL, поиск по папке;
+  - сохранение локального пути VPK и создание/обновление `VrfGuiContext` для экспорта и ссылок;
+  - добавлены `INavigationService` и переход на экран экспорта;
+  - рабочая область переведена на `Tapped` для корректного подавления tap после долгого нажатия.
+- **Android-проект:**
+  - `MainActivity` больше не является launcher-активностью, launcher перенесён в `SplashActivity`;
+  - в `MainActivity` реализованы запросы runtime-разрешений и системного доступа к хранилищу;
+  - в `Application` зарегистрированы `StorageRootPath` и `EnsureStorageAccessAsync`;
+  - обновлены стили Android и версия приложения в `S2V.Mobile.Android.csproj`.
+- Внесены изменения в `CHANGELOG.md`.
+
+### Файлы
+- Добавлены: `Core/Services/Export/MobileExportService.cs`, `Core/Services/Export/MobileExportProgressDialog.cs`, `Mobile/S2V.Mobile/Models/StorageRow.cs`, `Mobile/S2V.Mobile/ViewModels/ExportFormatSettingViewModel.cs`, `Mobile/S2V.Mobile.Android/SplashActivity.cs`.
+- Изменены: `Core/Services/Export/PackageExporter.cs`, `Mobile/S2V.Mobile/ViewModels/PackageViewModel.cs`, `Mobile/S2V.Mobile/ViewModels/ExportViewModel.cs`, `Mobile/S2V.Mobile/Views/PackageView.axaml`, `Mobile/S2V.Mobile/Views/PackageView.axaml.cs`, `Mobile/S2V.Mobile/Views/ExportView.axaml`, `Mobile/S2V.Mobile/Views/ExportView.axaml.cs`, `Mobile/S2V.Mobile/App.axaml.cs`, `Mobile/S2V.Mobile/Services/MobilePlatformServices.cs`, `Mobile/S2V.Mobile.Android/Application.cs`, `Mobile/S2V.Mobile.Android/MainActivity.cs`, `Mobile/S2V.Mobile.Android/Properties/AndroidManifest.xml`, `Mobile/S2V.Mobile.Android/S2V.Mobile.Android.csproj`, `Mobile/S2V.Mobile.Android/Resources/values/styles.xml`, `CHANGELOG.md`.
+
 ## [Unreleased] — 2026-12-29
 
 ### Изменено

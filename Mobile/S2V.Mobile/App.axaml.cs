@@ -19,7 +19,7 @@ public partial class App : Application
     {
         var navigation = new NavigationService();
         var shell = new ShellViewModel(navigation);
-        navigation.NavigateTo(new PackageViewModel(MobilePlatformServices.FilePicker));
+        navigation.NavigateTo(new PackageViewModel(MobilePlatformServices.FilePicker, navigation));
 
         if (ApplicationLifetime is IActivityApplicationLifetime activityLifetime)
         {

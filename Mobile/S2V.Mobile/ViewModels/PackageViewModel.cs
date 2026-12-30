@@ -2,7 +2,9 @@ using System.Collections.ObjectModel;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using GUI.Types.PackageViewer;
+using GUI.Utils;
 using S2V.Mobile.Models;
+using S2V.Mobile.Navigation;
 using S2V.Mobile.Services;
 using ValvePak;
 
@@ -11,17 +13,24 @@ namespace S2V.Mobile.ViewModels;
 public partial class PackageViewModel : ViewModelBase
 {
     private readonly IFilePickerService _filePicker;
+    private readonly INavigationService _navigation;
     private readonly Dictionary<VirtualPackageNode, PackageTreeNode> _folderTreeNodes = [];
     private Package? _package;
     private VirtualPackageNode? _virtualRoot;
     private VirtualPackageNode? _currentFolder;
     private PackageTreeNode? _treeRoot;
     private PackageTreeNode? _currentTreeNode;
+    private VrfGuiContext? _guiContext;
+    private VirtualPackageNode? _searchScopeFolder;
+    private PackageEntry? _contextMenuEntry;
+    private VirtualPackageNode? _contextMenuFolder;
+    private string _contextMenuTargetName = string.Empty;
     private bool _suppressSearchRefresh;
 
-    public PackageViewModel(IFilePickerService filePicker)
+    public PackageViewModel(IFilePickerService filePicker, INavigationService navigation)
     {
         _filePicker = filePicker;
+        _navigation = navigation;
         Title = "Package";
     }
 
@@ -54,6 +63,15 @@ public partial class PackageViewModel : ViewModelBase
     public partial bool IsVpkMenuExpanded { get; set; }
 
     [ObservableProperty]
+    public partial bool IsExplorerMenuExpanded { get; set; }
+
+    [ObservableProperty]
+    public partial bool IsTreeViewExpanded { get; set; }
+
+    [ObservableProperty]
+    public partial bool IsContextMenuOpen { get; set; }
+
+    [ObservableProperty]
     public partial bool IsSearchMode { get; set; }
 
     [ObservableProperty]
@@ -74,6 +92,20 @@ public partial class PackageViewModel : ViewModelBase
 
     public string VpkMenuArrow => IsVpkMenuExpanded ? "▾" : "▸";
 
+    public string ExplorerMenuArrow => IsExplorerMenuExpanded ? "▾" : "▸";
+
+    public string TreeViewArrow => IsTreeViewExpanded ? "▾" : "▸";
+
+    public string SearchPlaceholder => _searchScopeFolder is null
+        ? "Search files by name"
+        : $"Search in {GetFolderPath(_searchScopeFolder)}";
+
+    public bool IsContextMenuFolder => _contextMenuFolder is not null;
+
+    public string ContextMenuHeader => _contextMenuTargetName.Length == 0
+        ? string.Empty
+        : $"{_contextMenuTargetName} • {(_contextMenuFolder is not null ? "Folder" : "File")}";
+
     partial void OnIsPackageLoadedChanged(bool value)
     {
         OnPropertyChanged(nameof(IsPackageNotLoaded));
@@ -92,6 +124,16 @@ public partial class PackageViewModel : ViewModelBase
     partial void OnIsVpkMenuExpandedChanged(bool value)
     {
         OnPropertyChanged(nameof(VpkMenuArrow));
+    }
+
+    partial void OnIsExplorerMenuExpandedChanged(bool value)
+    {
+        OnPropertyChanged(nameof(ExplorerMenuArrow));
+    }
+
+    partial void OnIsTreeViewExpandedChanged(bool value)
+    {
+        OnPropertyChanged(nameof(TreeViewArrow));
     }
 
     partial void OnIsSearchModeChanged(bool value)
@@ -131,6 +173,18 @@ public partial class PackageViewModel : ViewModelBase
     }
 
     [RelayCommand]
+    private void ToggleExplorerMenu()
+    {
+        IsExplorerMenuExpanded = !IsExplorerMenuExpanded;
+    }
+
+    [RelayCommand]
+    private void ToggleTreeView()
+    {
+        IsTreeViewExpanded = !IsTreeViewExpanded;
+    }
+
+    [RelayCommand]
     private void ToggleSearch()
     {
         if (!IsPackageLoaded)
@@ -145,6 +199,8 @@ public partial class PackageViewModel : ViewModelBase
         }
         else
         {
+            _searchScopeFolder = null;
+            NotifySearchScopeChanged();
             SearchQuery = string.Empty;
             IsSearchMode = true;
         }
@@ -162,8 +218,162 @@ public partial class PackageViewModel : ViewModelBase
         }
     }
 
+    public void OpenContextMenuForRow(PackageRow? row)
+    {
+        if (row is null || row.IsParent)
+        {
+            return;
+        }
+
+        if (row.Entry is not null)
+        {
+            OpenContextMenuForFile(row.Entry);
+        }
+        else if (row.FolderNode is not null)
+        {
+            OpenContextMenuForFolder(row.FolderNode);
+        }
+    }
+
+    public void OpenContextMenuForNode(PackageTreeNode? node)
+    {
+        if (node?.FolderNode is not null)
+        {
+            OpenContextMenuForFolder(node.FolderNode);
+        }
+        else if (node?.Entry is not null)
+        {
+            OpenContextMenuForFile(node.Entry);
+        }
+    }
+
+    private void OpenContextMenuForFile(PackageEntry entry)
+    {
+        _contextMenuEntry = entry;
+        _contextMenuFolder = null;
+        _contextMenuTargetName = entry.GetFileName();
+        NotifyContextMenuChanged();
+        IsContextMenuOpen = true;
+    }
+
+    private void OpenContextMenuForFolder(VirtualPackageNode folder)
+    {
+        _contextMenuEntry = null;
+        _contextMenuFolder = folder;
+        _contextMenuTargetName = folder.Parent is null ? "/" : folder.Name;
+        NotifyContextMenuChanged();
+        IsContextMenuOpen = true;
+    }
+
+    private void NotifyContextMenuChanged()
+    {
+        OnPropertyChanged(nameof(IsContextMenuFolder));
+        OnPropertyChanged(nameof(ContextMenuHeader));
+    }
+
+    [RelayCommand]
+    private void CloseContextMenu()
+    {
+        IsContextMenuOpen = false;
+    }
+
+    [RelayCommand]
+    private void ExportAsIs()
+    {
+        BeginExport(decompile: false);
+    }
+
+    [RelayCommand]
+    private void DecompileAndExport()
+    {
+        BeginExport(decompile: true);
+    }
+
+    private void BeginExport(bool decompile)
+    {
+        if (_package is null
+            || _guiContext is null
+            || (_contextMenuEntry is null && _contextMenuFolder is null))
+        {
+            return;
+        }
+
+        var entry = _contextMenuEntry;
+        var folder = _contextMenuFolder;
+        IsContextMenuOpen = false;
+        IsSidebarOpen = false;
+        _navigation.NavigateTo(new ExportViewModel(_navigation, _package, _guiContext, entry, folder, decompile));
+    }
+
+    public string? GetContextMenuCopyName()
+    {
+        if (_contextMenuEntry is not null)
+        {
+            return _contextMenuEntry.GetFileName();
+        }
+
+        if (_contextMenuFolder is not null)
+        {
+            return _contextMenuFolder.Parent is null ? "/" : _contextMenuFolder.Name;
+        }
+
+        return null;
+    }
+
+    public string? GetContextMenuCopyUrl()
+    {
+        if (_guiContext is null)
+        {
+            return null;
+        }
+
+        var path = _contextMenuEntry?.GetFullPath() ?? _contextMenuFolder?.GetFullPath();
+        if (path is null)
+        {
+            return null;
+        }
+
+        if (_contextMenuFolder is not null && path.Length > 0)
+        {
+            path = $"{path}{Package.DirectorySeparatorChar}";
+        }
+
+        return _guiContext.GetLocalEntryLink(path) ?? _guiContext.GetEntryDisplayPath(path);
+    }
+
+    [RelayCommand]
+    private void SearchInFolder()
+    {
+        if (_contextMenuFolder is null || !IsPackageLoaded)
+        {
+            return;
+        }
+
+        var folder = _contextMenuFolder;
+        IsContextMenuOpen = false;
+        IsSidebarOpen = false;
+        ExitSearch();
+        DisplayFolder(folder);
+        _searchScopeFolder = folder;
+        NotifySearchScopeChanged();
+        SearchQuery = string.Empty;
+        IsSearchMode = true;
+        StatusMessage = "Ready";
+    }
+
+    private void NotifySearchScopeChanged()
+    {
+        OnPropertyChanged(nameof(SearchPlaceholder));
+    }
+
     public bool HandleBack()
     {
+        if (IsContextMenuOpen)
+        {
+            IsContextMenuOpen = false;
+            return true;
+        }
+
         if (!IsSidebarOpen)
         {
             return false;
@@ -205,9 +415,14 @@ public partial class PackageViewModel : ViewModelBase
         {
             var loaded = await Task.Run(() => PackageService.Load(picked.LocalPath));
             var previousPackage = _package;
+            var previousContext = _guiContext;
 
             _package = loaded.Package;
             _virtualRoot = loaded.Root;
+            _guiContext = new VrfGuiContext(picked.LocalPath, null, loadSearchPaths: false)
+            {
+                CurrentPackage = loaded.Package,
+            };
             PackageName = picked.DisplayName;
             Summary = $"{loaded.FolderCount} folders, {loaded.FileCount} files, {ByteSizeFormatter.Format(loaded.Root.TotalSize)}";
 
@@ -215,13 +430,26 @@ public partial class PackageViewModel : ViewModelBase
             IsSearchMode = false;
             SearchQuery = string.Empty;
             _suppressSearchRefresh = false;
+            IsContextMenuOpen = false;
+            _contextMenuEntry = null;
+            _contextMenuFolder = null;
+            _searchScopeFolder = null;
+            NotifySearchScopeChanged();
+            NotifyContextMenuChanged();
 
             ResetSidebarTree(loaded.Root);
             DisplayFolder(loaded.Root);
             IsPackageLoaded = true;
             StatusMessage = "Ready";
 
-            previousPackage?.Dispose();
+            if (previousContext is not null)
+            {
+                previousContext.Dispose();
+            }
+            else
+            {
+                previousPackage?.Dispose();
+            }
         }
         catch (Exception exception)
         {
@@ -389,13 +617,14 @@ public partial class PackageViewModel : ViewModelBase
 
     private void AddSearchRows(string query)
     {
-        if (_virtualRoot is null)
+        var searchRoot = _searchScopeFolder ?? _virtualRoot;
+        if (searchRoot is null)
         {
             return;
         }
 
         var matches = new List<(string Path, PackageRow Row)>();
-        CollectMatchingFiles(_virtualRoot, query, matches);
+        CollectMatchingFiles(searchRoot, query, matches);
 
         foreach (var match in matches.OrderBy(static item => item.Path, StringComparer.OrdinalIgnoreCase))
         {
@@ -450,6 +679,8 @@ public partial class PackageViewModel : ViewModelBase
         _suppressSearchRefresh = true;
         IsSearchMode = false;
         SearchQuery = string.Empty;
+        _searchScopeFolder = null;
+        NotifySearchScopeChanged();
         _suppressSearchRefresh = false;
     }
 

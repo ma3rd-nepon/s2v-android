@@ -95,6 +95,55 @@ namespace GUI.Types.Exporter
             }
         }
 
+        /// <summary>
+        /// Selects the output format for a queued file type. Mobile export chooses formats in its own UI
+        /// instead of the desktop output types dialog.
+        /// </summary>
+        internal void SetOutputFormat(string typeName, string? outputFormat)
+        {
+            if (fileTypesToExtract.TryGetValue(typeName, out var fileType))
+            {
+                fileType.OutputFormat = outputFormat;
+            }
+        }
+
+        /// <summary>
+        /// Runs the queued extraction directly into <paramref name="outputDirectory"/> without platform dialogs.
+        /// Used by the mobile export service, which owns destination and format selection.
+        /// </summary>
+        internal async Task<MobileExportResult> ExecuteMobileAsync(string outputDirectory, IProgress<MobileExportProgress>? progressReporter, CancellationToken cancellationToken)
+        {
+            if (filesToExtract.Count == 0)
+            {
+                return new MobileExportResult(0, 0, 0, null, null);
+            }
+
+            path = outputDirectory;
+            var total = filesToExtract.Count;
+            using var directProgress = new MobileExportProgressDialog(progressReporter);
+            progress = directProgress;
+
+            if (decompile)
+            {
+                gltfExporter = new GltfModelExporter(new TrackingFileLoader(exportData.FileLoader))
+                {
+                    ProgressReporter = directProgress,
+                };
+            }
+
+            try
+            {
+                await ExtractQueuedFilesAsync(cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                progress = null;
+                gltfExporter = null;
+            }
+
+            return new MobileExportResult(total, processed, filesFailedToExport, firstFailedFile, firstFailure?.Message);
+        }
+
         private void QueueFolder(VirtualPackageNode folder, bool includeSubfolders, bool keepPackageStructure, string relativeFolder)
         {
             foreach (var file in folder.Files)
@@ -290,6 +339,36 @@ namespace GUI.Types.Exporter
             ErrorReport.ShowDialog("Some files failed to export", text.ToString().TrimEnd(), report.ToString());
         }
 
+        internal static List<string> GetOutputTypes(string typeName, out string firstType)
+        {
+            var resourceType = ResourceTypeExtensions.DetermineByFileExtension("." + typeName);
+            firstType = resourceType != ResourceType.Unknown
+                ? FileExtract.GetExtension(resourceType)
+                : typeName.EndsWith(GameFileLoader.CompiledFileSuffix, StringComparison.OrdinalIgnoreCase) ? typeName[..^2] : typeName;
+
+            var outputTypes = new List<string>
+            {
+                "* Do not export *",
+                firstType,
+            };
+
+            if (firstType is "vmdl" or "vmesh" or "vmap" or "vwrld" or "vwnod" or "vnmclip" or "vnmskel")
+            {
+                outputTypes.Add("gltf");
+                outputTypes.Add("glb");
+            }
+            else if (firstType == "vtex")
+            {
+                outputTypes.Insert(1, "image");
+            }
+            else if (firstType == "vsnd")
+            {
+                outputTypes.Insert(1, "sound");
+            }
+
+            return outputTypes;
+        }
+
         private bool ShowTypesDialog()
         {
             var hasVmap = fileTypesToExtract.Any(x => x.Key == "vmap_c");
@@ -298,30 +377,7 @@ namespace GUI.Types.Exporter
 
             foreach (var (typeName, type) in orderedTypes)
             {
-                var resourceType = ResourceTypeExtensions.DetermineByFileExtension("." + typeName);
-                var firstType = resourceType != ResourceType.Unknown
-                    ? FileExtract.GetExtension(resourceType)
-                    : typeName.EndsWith(GameFileLoader.CompiledFileSuffix, StringComparison.OrdinalIgnoreCase) ? typeName[..^2] : typeName;
-
-                var outputTypes = new List<string>()
-                {
-                    "* Do not export *",
-                    firstType,
-                };
-
-                if (firstType is "vmdl" or "vmesh" or "vmap" or "vwrld" or "vwnod" or "vnmclip" or "vnmskel")
-                {
-                    outputTypes.Add("gltf");
-                    outputTypes.Add("glb");
-                }
-                else if (firstType == "vtex")
-                {
-                    outputTypes.Insert(1, "image");
-                }
-                else if (firstType == "vsnd")
-                {
-                    outputTypes.Insert(1, "sound");
-                }
+                var outputTypes = GetOutputTypes(typeName, out var firstType);
 
                 // Select first suggested type, the 0th item is always "do not export"
                 // For folders containing a map, default to "do not export", except for the map itself.
